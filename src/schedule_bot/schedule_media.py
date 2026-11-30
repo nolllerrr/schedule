@@ -14,9 +14,9 @@ from schedule_bot.domain import Lesson, LessonSegment, ScheduleChange
 logger = logging.getLogger(__name__)
 
 
-def snapshot_lessons(payload: dict) -> list[Lesson]:
+def snapshot_lessons(payload: dict, *, key: str = "lessons") -> list[Lesson]:
     lessons = []
-    for item in payload["lessons"]:
+    for item in payload[key]:
         row = dict(item)
         row["lesson_date"] = date.fromisoformat(row["lesson_date"])
         row["segments"] = tuple(LessonSegment(**segment) for segment in row.get("segments", ()))
@@ -33,10 +33,12 @@ def snapshot_changes(payload: dict) -> list[ScheduleChange]:
 
 async def change_photo(
     changes: Sequence[ScheduleChange], *, role: str, target: str, lesson_date: date,
+    before_lessons: Sequence[Lesson] | None = None, after_lessons: Sequence[Lesson] | None = None,
 ) -> InputMediaPhoto | None:
     try:
         png = await get_card_service().get_change_card(
             role=role, target=target, lesson_date=lesson_date, changes=changes,
+            before_lessons=before_lessons, after_lessons=after_lessons,
         )
     except Exception as error:
         logger.info("Change media unavailable (%s)", type(error).__name__)

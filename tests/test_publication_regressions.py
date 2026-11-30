@@ -71,6 +71,27 @@ def test_two_new_urls_with_same_sha_share_snapshot_and_one_effective_delivery(tm
     assert active_and_outbox(repo) == before
 
 
+def test_publication_change_outbox_keeps_full_day_from_both_effective_versions(tmp_path):
+    repo = ScheduleRepository(tmp_path / "snapshots.db")
+    repo.save_profile(123, role="student", target="A")
+    first = schedule(groups=("A", "B"))
+    other_slot = replace(first.lessons[0], position=2, lesson_number=2, lesson_label="2 пара",
+                         subject="Other slot")
+    original = replace(first, lessons=first.lessons + (other_slot,))
+    repo.reconcile_publications([publication("one", "original", original)])
+    for row in repo.pending_notifications():
+        repo.mark_notification_sent(row["id"])
+
+    correction = replace(original, lessons=(replace(first.lessons[0], subject="Corrected"),
+                                            first.lessons[1], other_slot))
+    repo.reconcile_publications([publication("one", "corrected", correction)])
+    [queued] = repo.pending_notifications()
+    payload = queued["card_payload"]
+    assert [change["kind"] for change in payload["changes"]] == ["modified"]
+    assert {lesson["subject"] for lesson in payload["before_lessons"]} == {"Original A", "Other slot"}
+    assert {lesson["subject"] for lesson in payload["after_lessons"]} == {"Corrected", "Other slot"}
+
+
 def test_known_loser_destructive_fallback_is_quarantined_and_can_be_explicitly_approved(tmp_path):
     repo = ScheduleRepository(tmp_path / "fallback.db")
     wide = schedule("wide.xlsx", broad=True)

@@ -955,7 +955,8 @@ class ScheduleRepository(ReportRepositoryMixin):
                     ),
                 )
                 self._enqueue_import_notifications(
-                    connection, import_id, changes, new_dates, parsed.lessons, now
+                    connection, import_id, changes, new_dates, parsed.lessons, now,
+                    old_lessons=old_lessons,
                 )
                 connection.executemany(
                     "INSERT INTO active_schedule_dates VALUES (?, ?, ?) "
@@ -1030,6 +1031,8 @@ class ScheduleRepository(ReportRepositoryMixin):
         new_dates: tuple[date, ...],
         lessons: tuple[Lesson, ...],
         now: str,
+        *,
+        old_lessons: list[Lesson],
     ) -> None:
         first_notification_date = date.min
         if self._notification_timezone is not None:
@@ -1063,6 +1066,7 @@ class ScheduleRepository(ReportRepositoryMixin):
                             target=target,
                             new_dates=new_dates,
                             lessons=lessons,
+                            old_lessons=old_lessons,
                         )
                     )
                 for index, content in enumerate(chunks_by_profile[key]):
