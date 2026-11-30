@@ -27,9 +27,12 @@ CHAT = -100123
 TEACHER = "Иванов И.И."
 
 
-def parsed(subject="Математика"):
+def parsed(subject="Математика", *, context_subject=None):
     lessons = (Lesson(DAY, "ИС-22", 1, "1 пара", 1, "09:00", "10:30", subject, TEACHER, "24",
                       raw_data={"private-source": "not-for-the-outbox"}),)
+    if context_subject is not None:
+        lessons += (replace(lessons[0], position=3, lesson_label="3 пара", lesson_number=3,
+                            start_time="12:20", end_time="13:50", subject=context_subject),)
     return ParsedSchedule("26.10.xlsx", DAY, DAY, (DAY,), lessons)
 
 
@@ -142,10 +145,15 @@ async def test_change_notification_delivers_real_before_after_cards(repository, 
     pending = repository.pending_notifications()
     assert len(pending) == 3
     for row in pending:
-        change = row["card_payload"]["changes"][0]
-        assert row["card_payload"]["kind"] == "changes" and change["kind"] == kind
+        payload = row["card_payload"]
+        change = payload["changes"][0]
+        assert payload["kind"] == "changes" and change["kind"] == kind
         assert all("raw_data" not in value for side in ("before", "after")
                    if (value := change[side]) is not None)
+        assert len(payload["before_lessons"]) == len(original.lessons)
+        assert len(payload["after_lessons"]) == len(updated.lessons)
+        assert all("raw_data" not in value
+                   for side in ("before_lessons", "after_lessons") for value in payload[side])
     fake_bot = bot()
     await notifier(fake_bot, repository).notify_import(result)
     assert fake_bot.send_photo.await_count == 3
@@ -159,26 +167,28 @@ async def test_change_notification_delivers_real_before_after_cards(repository, 
 
 @pytest.mark.asyncio
 async def test_change_card_failure_preserves_complete_text(repository, monkeypatch):
-    repository.import_schedule(parsed(), sha256="initial")
+    repository.import_schedule(parsed(context_subject="История"), sha256="initial")
     for row in repository.pending_notifications():
         repository.mark_notification_sent(row["id"])
-    repository.import_schedule(parsed("Физика"), sha256="updated")
+    repository.import_schedule(parsed("Физика", context_subject="История"), sha256="updated")
     monkeypatch.setattr(schedule_media, "get_card_service", lambda: SimpleNamespace(
         get_change_card=AsyncMock(side_effect=CardNotSupported())))
     fake_bot = bot()
     assert await notifier(fake_bot, repository).deliver_pending() == 3
     fake_bot.send_photo.assert_not_called()
     assert fake_bot.send_message.await_count == 3
-    assert all("Физика" in sent.args[1] and "Математика" in sent.args[1]
-               and "Расписание изменилось" in sent.args[1] for sent in fake_bot.send_message.call_args_list)
+    for sent in fake_bot.send_message.call_args_list:
+        message = sent.args[1]
+        assert all(text in message for text in ("Расписание изменилось", "Физика", "Математика"))
+        assert message.count("История") == 2
 
 
 @pytest.mark.asyncio
 async def test_change_card_retry_preserves_both_sides_after_another_import(repository, monkeypatch):
-    repository.import_schedule(parsed(), sha256="initial")
+    repository.import_schedule(parsed(context_subject="История"), sha256="initial")
     for row in repository.pending_notifications():
         repository.mark_notification_sent(row["id"])
-    repository.import_schedule(parsed("Физика"), sha256="changed")
+    repository.import_schedule(parsed("Физика", context_subject="История"), sha256="changed")
     service = SimpleNamespace(get_change_card=AsyncMock(return_value=b"png"))
     monkeypatch.setattr(schedule_media, "get_card_service", lambda: service)
     fake_bot = bot()
@@ -187,7 +197,7 @@ async def test_change_card_retry_preserves_both_sides_after_another_import(repos
     worker = notifier(fake_bot, repository, clock=lambda: clock[0])
     assert await worker.deliver_pending(limit=1) == 0
     first = repository.pending_notifications(now=clock[0] + timedelta(days=1))[0]
-    repository.import_schedule(parsed("Химия"), sha256="newer")
+    repository.import_schedule(parsed("Химия", context_subject="Обществознание"), sha256="newer")
     clock[0] = datetime.fromisoformat(first["next_attempt_at"]) + timedelta(seconds=1)
     reloaded = ScheduleRepository(repository.database_path)
     assert await notifier(fake_bot, reloaded, clock=lambda: clock[0]).deliver_pending(limit=1) == 1
@@ -196,6 +206,36 @@ async def test_change_card_retry_preserves_both_sides_after_another_import(repos
     for call in service.get_change_card.call_args_list:
         change = call.kwargs["changes"][0]
         assert change.before.subject == "Математика" and change.after.subject == "Физика"
+        before = {lesson.position: lesson.subject for lesson in call.kwargs["before_lessons"]}
+        after = {lesson.position: lesson.subject for lesson in call.kwargs["after_lessons"]}
+        assert before == {1: "Математика", 3: "История"}
+        assert after == {1: "Физика", 3: "История"}
+
+
+@pytest.mark.asyncio
+async def test_legacy_queued_change_photo_delivers_without_full_day_snapshots(repository, renderer):
+    original = parsed()
+    result = repository.import_schedule(original, sha256="initial")
+    for row in repository.pending_notifications():
+        repository.mark_notification_sent(row["id"])
+    lesson = original.lessons[0]
+    repository.enqueue_notifications([{
+        "import_id": result.import_id, "destination_id": 123, "destination_kind": "user",
+        "chat_type": "private", "chunk_index": 1, "text": "Сохранённое изменение",
+        "card_payload": {
+            "kind": "changes", "role": "student", "target": "ИС-22", "date": DAY.isoformat(),
+            "render": True, "last": True, "following_chunks": 0,
+            "changes": [{"kind": "modified", "before": lesson.to_dict(),
+                         "after": replace(lesson, room="45").to_dict()}],
+        },
+    }])
+
+    fake_bot = bot()
+    assert await notifier(fake_bot, repository).deliver_pending() == 1
+    fake_bot.send_photo.assert_awaited_once()
+    fake_bot.send_message.assert_not_called()
+    with Image.open(BytesIO(fake_bot.send_photo.call_args.args[1].data)) as image:
+        assert image.size == (1080, 940)
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,7 @@ from weakref import WeakKeyDictionary
 from schedule_bot import card_renderer, change_card_renderer
 from schedule_bot.card_renderer import CardNotSupported
 from schedule_bot.domain import Lesson, ScheduleChange
+from schedule_bot.notification_content import MAX_DAY_LESSONS
 
 
 class CardBusy(RuntimeError):
@@ -135,19 +136,33 @@ class CardService:
 
     async def get_change_card(
         self, *, role: str, target: str, lesson_date: date, changes: Sequence[ScheduleChange],
+        before_lessons: Sequence[Lesson] | None = None, after_lessons: Sequence[Lesson] | None = None,
     ) -> bytes:
-        if not 0 < len(changes) <= change_card_renderer.MAX_CHANGES:
-            raise CardNotSupported("Слишком много изменений для одной карточки.")
         profile = dict(role=role, target=target, lesson_date=lesson_date)
+        day_keys = None
+        day_snapshots = {}
+        max_changes = change_card_renderer.MAX_CHANGES
+        if before_lessons is not None and after_lessons is not None:
+            if max(len(before_lessons), len(after_lessons)) > MAX_DAY_LESSONS:
+                raise CardNotSupported("Слишком много занятий для одной карточки.")
+            max_changes = len(before_lessons) + len(after_lessons)
+            day_snapshots = {"before_lessons": tuple(before_lessons), "after_lessons": tuple(after_lessons)}
+            day_keys = [card_cache_key(lessons, **profile) if lessons else None for lessons in day_snapshots.values()]
+        elif before_lessons is not None or after_lessons is not None:
+            raise CardNotSupported("Неполный снимок расписания.")
+        if not 0 < len(changes) <= max_changes:
+            raise CardNotSupported("Слишком много изменений для одной карточки.")
         rows = [
             [change.kind, *[card_cache_key([lesson], **profile) if lesson is not None else None
                             for lesson in (change.before, change.after)]]
             for change in changes
         ]
         key = hashlib.sha256(json.dumps(
-            [change_card_renderer.TEMPLATE_VERSION, rows], ensure_ascii=True,
+            [change_card_renderer.TEMPLATE_VERSION, rows, day_keys], ensure_ascii=True,
         ).encode("utf-8")).hexdigest()
-        return await self._request(key, change_card_renderer.render_changes, tuple(changes), **profile)
+        return await self._request(
+            key, change_card_renderer.render_changes, tuple(changes), **profile, **day_snapshots,
+        )
 
     async def _request(self, key: str, renderer: Callable[..., bytes], items: tuple, **profile) -> bytes:
         if self._closed:

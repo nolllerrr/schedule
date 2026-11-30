@@ -540,9 +540,13 @@ class ScheduleNotifier:
                         day = date.fromisoformat(payload["date"])
                     if payload and payload.get("kind") == "changes":
                         if payload.get("render", True):
+                            day_snapshots = {
+                                key: snapshot_lessons(payload, key=key)
+                                for key in ("before_lessons", "after_lessons") if key in payload
+                            }
                             photo = await change_photo(
                                 snapshot_changes(payload), role=payload["role"], target=payload["target"],
-                                lesson_date=day,
+                                lesson_date=day, **day_snapshots,
                             )
                     elif payload:
                         report = await notification_report_button(self.repository, self.admin_ids, self.bot, delivery)

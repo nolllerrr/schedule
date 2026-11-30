@@ -185,7 +185,10 @@ def reconcile_publications(repository: ScheduleRepository, publications: list[Pu
                 "source_import_id=excluded.source_import_id,effective_import_id=excluded.effective_import_id",
                 ((day.isoformat(), owner, event_id) for day, (owner, _) in winners.items()),
             )
-            repository._enqueue_import_notifications(connection, event_id, changes, new_dates, effective.lessons, now)
+            repository._enqueue_import_notifications(
+                connection, event_id, changes, new_dates, effective.lessons, now,
+                old_lessons=old_lessons,
+            )
             connection.commit()
             return ImportResult(event_id, False, changes, effective, new_dates)
         except Exception:

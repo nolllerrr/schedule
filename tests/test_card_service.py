@@ -207,8 +207,10 @@ async def test_change_cache_includes_both_sides_and_excludes_raw_cells(monkeypat
     service = CardService()
     change = ScheduleChange("modified", lesson(), lesson(room="45"))
 
-    async def card(value):
-        return await service.get_change_card(role="student", target="ИС-22", lesson_date=DAY, changes=[value])
+    async def card(value, **snapshots):
+        return await service.get_change_card(
+            role="student", target="ИС-22", lesson_date=DAY, changes=[value], **snapshots,
+        )
 
     try:
         assert await card(change) == await card(change) == b"1"
@@ -218,6 +220,16 @@ async def test_change_cache_includes_both_sides_and_excludes_raw_cells(monkeypat
         assert await card(replace(change, kind="moved")) == b"4"
         monkeypatch.setattr(change_card_renderer, "TEMPLATE_VERSION", "next-design")
         assert await card(change) == b"5"
+        context = lesson(position=4, lesson_number=3, lesson_label="3 пара", subject="История")
+        before = [change.before, context]
+        after = [change.after, context]
+        assert await card(change, before_lessons=before, after_lessons=after) == b"6"
+        assert await card(change, before_lessons=before[::-1], after_lessons=after) == b"6"
+        changed_context = replace(context, subject="Русский язык")
+        assert await card(change, before_lessons=[change.before, changed_context],
+                          after_lessons=after) == b"7"
+        assert await card(change, before_lessons=before,
+                          after_lessons=[change.after, changed_context]) == b"8"
     finally:
         await service.aclose()
 
