@@ -954,7 +954,7 @@ function widgetAccessory(widget, model) {
   } else {
     widgetText(widget, widgetJoin(model.group, status) || "Расписание", Font.mediumSystemFont(11));
     if (lesson) {
-      widgetText(widget, lesson.discipline, font, 2);
+      widgetText(widget, lesson.discipline, font, null, 2);
       const room = lesson.room ? `Ауд. ${lesson.room}` : "";
       widgetText(widget, widgetJoin(futureDate, widgetRange(lesson), room), Font.regularSystemFont(10));
     }

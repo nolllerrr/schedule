@@ -567,6 +567,22 @@ const PREVIEW_METHODS = [
   "presentSmall", "presentMedium", "presentLarge", "presentAccessoryRectangular", "presentAccessoryCircular", "presentAccessoryInline",
 ];
 
+class NativeColor {
+  constructor(value) { this.value = value; }
+  static dynamic(light, dark) { return new NativeColor({ light, dark }); }
+}
+
+function addNativeColorProperty(node, property) {
+  let color;
+  Object.defineProperty(node, property, {
+    get() { return color; },
+    set(value) {
+      if (!(value instanceof NativeColor)) throw new TypeError(`${property}: Expected value of type Color`);
+      color = value;
+    },
+  });
+}
+
 class NativeStack {
   constructor() {
     this.children = [];
@@ -580,12 +596,14 @@ class NativeStack {
 
   addText(text) {
     const node = { text, centerAlignText() {} };
+    addNativeColorProperty(node, "textColor");
     this.children.push(node);
     return node;
   }
 
   addImage(image) {
     const node = { image };
+    addNativeColorProperty(node, "tintColor");
     this.children.push(node);
     return node;
   }
@@ -601,7 +619,10 @@ function flatten(stack) {
   return [stack, ...(stack.children || []).flatMap(flatten)];
 }
 
-async function runNative({ selections = [], textInputs = [], runsInWidget = false, widgetParameter, request, files = new MemoryFileManager() } = {}) {
+async function runNative({
+  selections = [], textInputs = [], runsInWidget = false, widgetFamily = "small", widgetParameter, request,
+  files = new MemoryFileManager(),
+} = {}) {
   const state = { requests: 0, completed: 0 };
   files.documentsDirectory = () => "/documents";
   class ListWidget extends NativeStack {}
@@ -609,10 +630,6 @@ async function runNative({ selections = [], textInputs = [], runsInWidget = fals
     ListWidget.prototype[method] = function () {
       state.preview = { method, widget: this };
     };
-  }
-  class Color {
-    constructor(hex) { this.hex = hex; }
-    static dynamic(light, dark) { return { light, dark }; }
   }
   class Size {
     constructor(width, height) { this.width = width; this.height = height; }
@@ -633,7 +650,7 @@ async function runNative({ selections = [], textInputs = [], runsInWidget = fals
     },
     Date: class extends Date { static now() { return TIME; } },
     FileManager: { local: () => files },
-    ListWidget, Color, Font, Size,
+    ListWidget, Color: NativeColor, Font, Size,
     Request: class {
       constructor(address) {
         state.requests += 1;
@@ -659,7 +676,7 @@ async function runNative({ selections = [], textInputs = [], runsInWidget = fals
     UITableRow: class { addText() {} },
     URLScheme: { forRunningScript: () => "scriptable:///run" },
     args: { widgetParameter },
-    config: { runsInWidget, widgetFamily: "small" },
+    config: { runsInWidget, widgetFamily },
   });
   return state;
 }
@@ -677,6 +694,38 @@ test("Scriptable's offline demo dispatches each native preview without HTTP", as
     assert.ok(elements.every(element => element.lineLimit >= 1 && element.lineLimit <= 2));
   }
 });
+
+const currentDiscipline = fixture.denseMonday.lessons[2].discipline;
+const lockScreenCases = [
+  {
+    family: "accessoryRectangular",
+    lines: [[`${GROUP} · Пара идёт`, 1], [currentDiscipline, 2], ["10:20–11:50 · Ауд. 205 / 206", 1]],
+  },
+  { family: "accessoryCircular", lines: [["11:50", 1], ["Идёт", 1]], icon: "calendar" },
+  { family: "accessoryInline", lines: [[`Идёт · до 11:50 · ${currentDiscipline}`, 1]] },
+];
+
+for (const { family, lines, icon } of lockScreenCases) {
+  test(`renders the current lesson in ${family} with system colors`, async () => {
+    const files = new MemoryFileManager();
+    const directory = "/documents/schedule-ios-widget";
+    files.createDirectory(directory);
+    files.writeString(`${directory}/settings-v1.json`, JSON.stringify({ ...SETTINGS, mode: "today", telegramUrl: "" }));
+
+    const state = await runNative({
+      files, runsInWidget: true, widgetFamily: family,
+      request: async () => response(200, fixture.denseMonday),
+    });
+
+    assert.equal(state.completed, 1);
+    assert.equal(state.requests, 1);
+    const elements = flatten(state.widget);
+    const textNodes = elements.filter(element => element.text);
+    assert.deepEqual(textNodes.map(({ text, lineLimit }) => [text, lineLimit]), lines);
+    assert.deepEqual(elements.filter(element => element.image).map(element => element.image), icon ? [icon] : []);
+    assert.ok(elements.every(element => element.textColor === undefined && element.tintColor === undefined));
+  });
+}
 
 test("a new home widget prompts setup and opens the Scriptable script on tap", async () => {
   const state = await runNative({ runsInWidget: true });
