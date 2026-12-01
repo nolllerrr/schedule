@@ -32,6 +32,8 @@ jobs:
         run: python -m ruff check --select F src tests scripts
       - name: Test
         run: python -m pytest --basetemp=.cache/pytest/ci
+      - name: Test Scriptable widget
+        run: node --test integrations/ios-scriptable/tests/schedule-widget.test.cjs
       - name: Build immutable release image
         run: |
           docker build --target core --tag schedule-bot:core-ci .

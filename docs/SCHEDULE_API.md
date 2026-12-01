@@ -117,6 +117,8 @@ FastAPI и Uvicorn запускаются отдельным процессом 
 
 ### Ручная проверка и Scriptable
 
+Готовый скрипт, установка и настройки виджетов описаны в [инструкции для iPhone](../integrations/ios-scriptable/README.md).
+
 ```sh
 curl -i http://127.0.0.1:8000/readyz
 curl -i http://127.0.0.1:8000/api/v1/groups
