@@ -37,7 +37,12 @@ jobs:
           docker build --target core --tag schedule-bot:core-ci .
           docker run --rm --network none --entrypoint python schedule-bot:core-ci -c "import shutil; from schedule_bot.config import Settings; from schedule_bot.bot.app import run_bot; assert shutil.which('grok') is None; assert not Settings.from_env(require_bot_token=False).grok_reactions_enabled"
           docker build --label org.opencontainers.image.revision="$GITHUB_SHA" --tag schedule-bot:ci .
+      - name: Check the optional Compose API profile
+        run: |
+          test "$(docker compose config --no-env-resolution --services)" = bot
+          docker compose --profile api config --no-env-resolution --services | grep -Fx api
       - name: Offline image smoke check
         run: |
           docker run --rm --network none --entrypoint grok schedule-bot:ci --no-auto-update --version
           docker run --rm --network none --entrypoint python schedule-bot:ci -c "from schedule_bot.repository import ScheduleRepository; from schedule_grok import load_config; from tempfile import TemporaryDirectory; from pathlib import Path; assert load_config().max_reaction_chars > 0; assert Path.home().joinpath('.grok').is_dir(); d=TemporaryDirectory(); r=ScheduleRepository(Path(d.name)/'check.db'); r.initialize(); print(r.current_schema_version())"
+          docker run --rm --network none --interactive --entrypoint python schedule-bot:ci - < scripts/check_schedule_api.py

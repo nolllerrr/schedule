@@ -61,6 +61,8 @@ docker compose exec bot schedule-bot health --json
 
 Настройка комментариев в Docker, сохранение авторизации и вход на сервере описаны в [Grok в продакшене](grok-production.md).
 
+Дополнительный профиль Compose `api` запускает публичный HTTP API с отдельной проверкой готовности. [Настройка API](SCHEDULE_API.md).
+
 ## Локальный запуск в Windows
 
 Нужен Python 3.14 или новее. Для разработки и CI версия 3.14 закреплена в `.python-version`; Docker использует Python 3.14.9. Команды PowerShell не требуют активации окружения:

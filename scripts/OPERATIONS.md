@@ -26,8 +26,8 @@ credentials survive versioned releases. It is separate from SQLite backups;
 never put its `auth.json` in a release archive. See
 [`docs/grok-production.md`](../docs/grok-production.md) for initial device login.
 
-CI checks export freshness, Ruff F, pytest, image construction and an offline
-SQLite startup. Main protection requires the `test-and-build` context from
+CI checks export freshness, Ruff F, pytest, image construction, and offline
+SQLite and HTTP API startup. Main protection requires the `test-and-build` context from
 GitHub Actions (app ID 15368) and an up-to-date branch, including administrators.
 Force pushes and deletion of main are disabled. Use a `codex/...` branch and
 a PR with a successful check for further changes. The workflow itself does
@@ -41,8 +41,8 @@ The existing `.deploy.json` format is supported: `server`, `port`, `remoteDir`,
 (default `schedule-bot`). Keep this file and SSH keys out of Git. The server
 must already have Python 3.14+, Docker/Compose, its own `.env`, a writable
 `data/` and exactly one existing bot container. `DATABASE_PATH` must resolve
-inside `/app/data`; all its database users must be this single bot instance.
-No other process may write this database during deploy/rollback.
+inside `/app/data`. The bot is the sole database writer. The release driver
+stops Compose API readers as well as the bot before database maintenance.
 
 ```powershell
 ./deploy.ps1 -Plan
@@ -66,6 +66,13 @@ environment file. It then starts the exact image ID and requires a fresh
 the expected schema and no container restarts. Failure restores the old image
 and snapshot. Snapshots are kept under `data/deployment-snapshots`; release
 manifests/state are under `releases/<SHA>-<UTC timestamp>/`.
+
+To include the optional HTTP API in releases, set `COMPOSE_PROFILES=api` in the
+server's `.env`. After the bot passes readiness, the driver starts the API from
+the same image and waits for its Compose healthcheck. Deploy and rollback report
+the API status separately as `ready`, `disabled`, or `unavailable`. An API startup
+failure leaves the healthy bot release active. See [API deployment and
+HTTPS](../docs/SCHEDULE_API.md) for manual startup and disabling the profile.
 
 The current release pointer is `.current-release.json`. Deployments use the
 same Compose project/service as the original installation; the old root
@@ -91,6 +98,9 @@ after a failed switch restores the snapshot. A snapshot rollback discards
 changes since its creation and can repeat external notifications whose
 `sent` state was recorded after that time. Use an isolated database and fake
 Telegram API for rehearsal. Never run a second polling bot on a real token.
+
+The driver starts the API after the previous bot passes readiness if the
+previous Compose file supports the `api` profile and the profile is active.
 
 The failed database is preserved separately before an in-place restore;
 its WAL/SHM are saved under `.original-wal`/`.original-shm` names and are not

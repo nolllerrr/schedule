@@ -7,8 +7,10 @@ import re
 import secrets
 import tempfile
 from dataclasses import dataclass, field
+from ipaddress import ip_address
 from pathlib import Path
 from typing import TypeVar
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 def _load_dotenv(path: Path = Path(".env")) -> None:
@@ -288,4 +290,42 @@ class Settings:
                 if item.strip()
             ),
             grok_reaction_chat_ids=_parse_grok_chat_ids(os.getenv("GROK_REACTION_CHAT_IDS", "")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleApiSettings:
+    database_path: Path = Path("data/schedule.db")
+    timezone: str = "Europe/Moscow"
+    stale_after_minutes: int = 120
+    host: str = "127.0.0.1"
+    port: int = 8000
+    rate_limit: int = 120
+
+    def __post_init__(self) -> None:
+        try:
+            ZoneInfo(self.timezone)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise ValueError("TIMEZONE must be a valid IANA timezone") from None
+        try:
+            ip_address(self.host)
+        except ValueError:
+            raise ValueError("SCHEDULE_API_HOST must be an IP address") from None
+        for name, value, maximum in (
+            ("SCHEDULE_API_PORT", self.port, 65535),
+            ("SCHEDULE_API_RATE_LIMIT", self.rate_limit, 100000),
+            ("SCHEDULE_STALE_AFTER_MINUTES", self.stale_after_minutes, 10080),
+        ):
+            if type(value) is not int or not 1 <= value <= maximum:
+                raise ValueError(f"{name} must be between 1 and {maximum}")
+
+    @classmethod
+    def from_env(cls) -> ScheduleApiSettings:
+        return cls(
+            database_path=Path(os.getenv("DATABASE_PATH", "data/schedule.db")),
+            timezone=os.getenv("TIMEZONE", "Europe/Moscow"),
+            stale_after_minutes=_number_from_env("SCHEDULE_STALE_AFTER_MINUTES", "120", int),
+            host=os.getenv("SCHEDULE_API_HOST", "127.0.0.1"),
+            port=_number_from_env("SCHEDULE_API_PORT", "8000", int),
+            rate_limit=_number_from_env("SCHEDULE_API_RATE_LIMIT", "120", int),
         )

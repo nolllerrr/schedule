@@ -6,7 +6,7 @@
 
 Это Telegram-бот расписания Петрозаводского архитектурно-строительного техникума. Он загружает Excel для корпуса 1, сохраняет версии расписания в SQLite, показывает занятия студентам и преподавателям, уведомляет групповые чаты, обновляет закрепления и принимает обращения об ошибках. Grok-комментарии — дополнительная функция.
 
-Стек: Python 3.14+, aiogram 3, APScheduler, SQLite, openpyxl и Pillow. Точную версию Python берите из `.python-version`, зависимости — из `pyproject.toml` и lock-файлов. Приложение использует long polling; отдельного HTTP-сервера нет.
+Стек: Python 3.14+, aiogram 3, APScheduler, SQLite, openpyxl, Pillow и FastAPI. Точную версию Python берите из `.python-version`, зависимости — из `pyproject.toml` и lock-файлов. Telegram-бот использует long polling. Публичный HTTP API запускается отдельно и читает ту же SQLite.
 
 ## Порядок работы агента
 
@@ -50,6 +50,7 @@
 | Переменные окружения и допустимые значения | `docs/configuration.md`, `.env.example` |
 | Excel, выбор публикаций, карантин и лимиты | `docs/excel.md` |
 | Пользовательские команды и навигация | `docs/usage.md` |
+| Публичный API, Scriptable, HTTPS и режим чтения SQLite | `docs/SCHEDULE_API.md` |
 | Карточки, текстовый fallback, ресурсные ограничения | `docs/schedule-cards.md` |
 | Обращения и ответы администратора | `docs/reports-implementation.md`, реализация `src/schedule_bot/reports/` |
 | Доставка, диагностика, хранение и очистка | `docs/operations.md` |

@@ -48,6 +48,7 @@ jobs:
         run: |
           docker run --rm --network none --entrypoint grok schedule-bot:deploy-check --no-auto-update --version
           docker run --rm --network none --entrypoint python schedule-bot:deploy-check -c "from schedule_bot.repository import ScheduleRepository; from schedule_grok import load_config; from tempfile import TemporaryDirectory; from pathlib import Path; assert load_config().max_reaction_chars > 0; assert Path.home().joinpath('.grok').is_dir(); d=TemporaryDirectory(); r=ScheduleRepository(Path(d.name)/'check.db'); r.initialize(); print(r.current_schema_version())"
+          docker run --rm --network none --interactive --entrypoint python schedule-bot:deploy-check - < scripts/check_schedule_api.py
 
   deploy:
     needs: test-and-build
