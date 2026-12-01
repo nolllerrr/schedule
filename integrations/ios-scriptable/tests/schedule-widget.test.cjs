@@ -8,12 +8,14 @@ const fixture = require("../examples/schedule-api.json");
 let {
   buildViewModel,
   dateAt,
+  homeWidgetHeight,
   lessonState,
   loadResource,
   loadSchedule,
   makeCache,
   parseWidgetParameter,
   selectLessons,
+  shortenDiscipline,
   shiftDate,
   validateDay,
   validateGroups,
@@ -29,12 +31,14 @@ test.before(async () => {
   ({
     buildViewModel,
     dateAt,
+    homeWidgetHeight,
     lessonState,
     loadResource,
     loadSchedule,
     makeCache,
     parseWidgetParameter,
     selectLessons,
+    shortenDiscipline,
     shiftDate,
     validateDay,
     validateGroups,
@@ -112,6 +116,20 @@ class MemoryFileManager {
 
 function cached(data, checkedAt = TIME, overrides = {}) {
   return { version: 1, data, checkedAt, etag: '"first"', retryAt: 0, issue: null, ...overrides };
+}
+
+function dayWithLessons(date, lessons) {
+  return {
+    ...fixture.denseMonday,
+    date,
+    status: lessons.length ? "available" : "no_lessons",
+    lessons: lessons.map(lesson => ({
+      ...lesson,
+      date,
+      start_at: lesson.start_at && `${date}${lesson.start_at.slice(10)}`,
+      end_at: lesson.end_at && `${date}${lesson.end_at.slice(10)}`,
+    })),
+  };
 }
 
 function dayResource(now, request, cache, { date = DATE, group = GROUP, subgroup = "" } = {}) {
@@ -225,6 +243,25 @@ test("per-widget parameters keep two groups independent and preserve API case", 
   assert.throws(() => parseWidgetParameter("ДЕМО-21;group=ДЕМО-22"));
   assert.throws(() => parseWidgetParameter("group=ДЕМО-21;mode=week"));
   assert.throws(() => parseWidgetParameter("и".repeat(129)));
+});
+
+test("keeps short discipline names and abbreviates long titles within the given text budget", () => {
+  assert.equal(shortenDiscipline("Геодезия", 22), "Геодезия");
+  assert.equal(shortenDiscipline("Основы финансовой грамотности", 25), "Основы фин. грамотности");
+  assert.equal(shortenDiscipline("Системное программирование", 31), "Сист. прогр.");
+  assert.equal(shortenDiscipline("Системное программирование / Подготовка и тестирование", 36), "Сист. прогр. / Под. и тест.");
+  assert.equal(shortenDiscipline("Д/О машинное обучение и анализ данных", 32), "Д/О машин. обуч. и анализ данных");
+  assert.equal(shortenDiscipline("Основы финансовой грамотности Д/О", 31), "Основы фин. грамотности Д/О");
+  assert.equal(shortenDiscipline("Формирование компетенций по строительству", 28), "Формирование компетенций");
+  const title = fixture.denseMonday.lessons[2].discipline;
+  const shortened = shortenDiscipline(title, 44);
+  assert.ok(Array.from(shortened).length <= 44);
+  assert.match(shortened, /[А-Яа-яЁё]/u);
+  assert.notEqual(shortened, title.slice(0, 44));
+  const narrow = shortenDiscipline(title, 22);
+  assert.ok(Array.from(narrow).length <= 22);
+  assert.match(narrow, /[А-Яа-яЁё]/u);
+  assert.equal(shortenDiscipline(title, 22), narrow);
 });
 
 test("uses ETag revalidation and skips redundant requests while a verified cache is recent", async () => {
@@ -362,6 +399,29 @@ test("after hours uses the next endpoint to cross days without scanning calendar
   assert.deepEqual(calls, ["/api/v1/schedule", "/api/v1/schedule/next"]);
 });
 
+test("Medium auto fetches tomorrow's full schedule only once today's lessons end", async () => {
+  const tomorrow = dayWithLessons(fixture.emptyTuesday.date, fixture.denseMonday.lessons.slice(1, 5));
+  const calls = [];
+  const request = async (address) => {
+    const url = new URL(address);
+    assert.equal(url.pathname, "/api/v1/schedule");
+    const date = url.searchParams.get("date");
+    calls.push(date);
+    return response(200, date === DATE ? fixture.denseMonday : tomorrow);
+  };
+  const shared = { request, settings: SETTINGS, family: "medium" };
+  const daytime = await loadSchedule({ ...shared, cache: makeCache(new MemoryFileManager(), "/cache"), now: TIME });
+  assert.deepEqual(calls, [DATE]);
+  assert.equal(daytime.today.data.date, DATE);
+
+  calls.length = 0;
+  const now = Date.parse("2026-12-07T17:00:00Z");
+  const ended = await loadSchedule({ ...shared, cache: makeCache(new MemoryFileManager(), "/cache"), now });
+  assert.deepEqual(calls, [DATE, tomorrow.date]);
+  assert.equal(ended.tomorrow.data.date, tomorrow.date);
+  assert.equal(widgetModel("medium", { ...ended, now }).title, "Завтра");
+});
+
 test("shows a known dated lesson from an earlier forecast when the daily request fails offline", async () => {
   const cache = makeCache(new MemoryFileManager(), "/cache");
   const url = `${API}/api/v1/schedule/next?group=${encodeURIComponent(GROUP)}`;
@@ -473,6 +533,8 @@ test("prepares the current long Cyrillic lesson and both times for Small", () =>
   assert.equal(model.focus.start, "10:20");
   assert.equal(model.focus.end, "11:50");
   assert.match(model.focus.room, /205/);
+  assert.equal(model.focusLabel, "СЕЙЧАС · 2 ПАРА");
+  assert.ok(model.focus.shortDiscipline.length < model.focus.discipline.length);
   assert.ok(model.stateLabel);
 });
 
@@ -484,6 +546,55 @@ test("keeps Medium dense-day rows bounded with visible current and muted finishe
   assert.ok(model.hidden > 0);
   assert.equal(model.rows.length + model.hidden, fixture.denseMonday.lessons.length);
   assert.ok(model.updatedLabel);
+  assert.equal(model.freshnessLabel, "Актуально");
+  assert.equal(model.countLabel, "6 пар");
+});
+
+test("Medium auto uses tomorrow's lessons after the end of school while Today mode keeps today's rows", () => {
+  const now = Date.parse("2026-12-07T17:00:00Z");
+  const tomorrow = cached(dayWithLessons(fixture.emptyTuesday.date, fixture.denseMonday.lessons.slice(4)), now);
+  const automatic = widgetModel("medium", { now, tomorrow });
+  const pinned = widgetModel("medium", { now, tomorrow, settings: { ...SETTINGS, mode: "today" } });
+
+  assert.equal(automatic.title, "Завтра");
+  assert.match(automatic.dateLabel, /08\.12/);
+  assert.deepEqual(automatic.rows.map(row => row.discipline), tomorrow.data.lessons.map(lesson => lesson.discipline));
+  assert.ok(automatic.rows.every(row => row.state === "upcoming"));
+  assert.equal(pinned.title, "Сегодня");
+  assert.ok(pinned.rows.length > 0);
+  assert.ok(pinned.rows.every(row => row.state === "finished"));
+
+  const untimedLesson = { ...fixture.denseMonday.lessons[0], start_at: null, end_at: null };
+  const unconfirmed = widgetModel("medium", { now, tomorrow, today: cached(dayWithLessons(DATE, [untimedLesson]), now) });
+  assert.equal(unconfirmed.title, "Сегодня");
+  assert.equal(unconfirmed.rows[0].state, "unknown");
+
+  const offline = widgetModel("medium", { now, tomorrow, today: cached(fixture.denseMonday, now, { issue: "offline" }) });
+  assert.equal(offline.title, "Завтра");
+  assert.equal(offline.freshnessLabel, "Нет сети");
+});
+
+test("Medium retains the ended day when tomorrow has no lessons or has not been published", () => {
+  const now = Date.parse("2026-12-07T17:00:00Z");
+  const empty = widgetModel("medium", { now, tomorrow: cached(fixture.emptyTuesday, now) });
+  const unpublishedDay = { ...fixture.emptyTuesday, status: "not_published" };
+  const unpublished = widgetModel("medium", { now, tomorrow: cached(unpublishedDay, now) });
+
+  for (const model of [empty, unpublished]) {
+    assert.equal(model.title, "Сегодня");
+    assert.ok(model.rows.length > 0);
+    assert.ok(model.rows.every(row => row.state === "finished"));
+    assert.match(model.stateLabel, /законч/i);
+  }
+});
+
+test("Medium gives a known later lesson priority over one completed row", () => {
+  const now = Date.parse("2026-12-07T17:00:00Z");
+  const model = widgetModel("medium", { now, next: cached(fixture.wednesdayNext, now) });
+  assert.equal(model.title, "Сегодня");
+  assert.match(model.mediumHint, /Далее · 09\.12 · 08:40/u);
+  assert.equal(model.rows.length, 5);
+  assert.equal(model.rows.length + model.hidden, fixture.denseMonday.lessons.length);
 });
 
 test("prepares Large with teacher details, current and next pair, and an empty tomorrow", () => {
@@ -493,8 +604,54 @@ test("prepares Large with teacher details, current and next pair, and an empty t
   assert.equal(current.start, "10:20");
   assert.equal(current.end, "11:50");
   assert.ok(model.nextLabel);
-  assert.match(model.tomorrowLabel, /завтра/i);
+  assert.match(model.tomorrowLabel, /завтра.*нет занят/i);
   assert.equal(model.tomorrowRows.length, 0);
+  const unpublished = widgetModel("large", { tomorrow: cached({ ...fixture.emptyTuesday, status: "not_published" }) });
+  assert.match(unpublished.tomorrowLabel, /завтра.*не опубликовано/i);
+});
+
+test("Large includes both complete days when the total fits", () => {
+  const today = cached(dayWithLessons(DATE, fixture.denseMonday.lessons.slice(0, 6)));
+  const tomorrow = cached(dayWithLessons(fixture.emptyTuesday.date, fixture.denseMonday.lessons.slice(0, 4)));
+  const model = widgetModel("large", { today, tomorrow });
+
+  assert.equal(model.rows.length, 6);
+  assert.equal(model.tomorrowRows.length, 4);
+  assert.equal(model.hidden, 0);
+  assert.equal(model.tomorrowHidden, 0);
+  assert.ok(model.rows.some(row => row.state === "current"));
+  assert.ok(model.tomorrowRows.every(row => row.start && row.end));
+});
+
+test("Large breaks a dense two-day schedule into one bounded list with honest per-day counts", () => {
+  const tomorrow = cached(dayWithLessons(fixture.emptyTuesday.date, fixture.denseMonday.lessons));
+  const model = widgetModel("large", { tomorrow, height: 282 });
+
+  assert.ok(model.rows.length > 0 && model.tomorrowRows.length > 0);
+  assert.ok(model.hidden + model.tomorrowHidden > 0);
+  assert.equal(model.rows.length + model.hidden, fixture.denseMonday.lessons.length);
+  assert.equal(model.tomorrowRows.length + model.tomorrowHidden, tomorrow.data.lessons.length);
+  assert.ok(model.rows.some(row => row.state === "current"));
+});
+
+test("Large adds detailed rows when the content has room for teachers and full lesson times", () => {
+  const today = cached(dayWithLessons(DATE, fixture.denseMonday.lessons.slice(1, 4)));
+  const tomorrow = cached(dayWithLessons(fixture.emptyTuesday.date, fixture.denseMonday.lessons.slice(1, 3)));
+  const model = widgetModel("large", { today, tomorrow, height: 350 });
+
+  assert.equal(model.hidden + model.tomorrowHidden, 0);
+  const current = model.rows.find(row => row.state === "current");
+  assert.equal(current.detailed, true);
+  assert.ok(current.teacher && current.start && current.end);
+});
+
+test("uses representative compact and landscape iPhone widget heights in points", () => {
+  const compact = { width: 375, height: 667 };
+  const landscape = { width: 844, height: 390 };
+  assert.equal(homeWidgetHeight("medium", compact), 148);
+  assert.equal(homeWidgetHeight("large", compact), 324);
+  assert.equal(homeWidgetHeight("medium", landscape), 158);
+  assert.equal(homeWidgetHeight("large", landscape), 354);
 });
 
 test("prepares all three lock screen families with the same active slot", () => {
@@ -514,9 +671,20 @@ test("chooses the next pair across empty or unpublished days after today's sched
     now,
   });
   assert.equal(model.focus.state, "upcoming");
+  assert.equal(model.focusLabel, "СЛЕДУЮЩАЯ ПАРА");
   assert.equal(model.focus.discipline, fixture.wednesdayNext.next.discipline);
   assert.match(model.focus.dateLabel, /9/);
   assert.ok(model.refreshAt > now);
+});
+
+test("Small promotes tomorrow's first pair when today's lessons have finished", () => {
+  const now = Date.parse("2026-12-07T17:00:00Z");
+  const tomorrow = cached(dayWithLessons(fixture.emptyTuesday.date, fixture.denseMonday.lessons.slice(1, 2)), now);
+  const model = widgetModel("small", { now, tomorrow });
+  assert.equal(model.focusLabel, "ЗАВТРА · 1 ПАРА");
+  assert.equal(model.focus.state, "upcoming");
+  assert.equal(model.focus.date, fixture.emptyTuesday.date);
+  assert.equal(model.focus.discipline, tomorrow.data.lessons[0].discipline);
 });
 
 test("distinguishes an empty Sunday, an unpublished day, and an ended school day", () => {
@@ -586,6 +754,7 @@ function addNativeColorProperty(node, property) {
 class NativeStack {
   constructor() {
     this.children = [];
+    addNativeColorProperty(this, "backgroundColor");
   }
 
   addStack() {
@@ -608,20 +777,28 @@ class NativeStack {
     return node;
   }
 
-  addSpacer() {}
+  addSpacer(length) { this.children.push({ spacer: length }); }
   centerAlignContent() {}
   layoutHorizontally() {}
   layoutVertically() {}
-  setPadding() {}
+  setPadding(...padding) { this.padding = padding; }
 }
 
 function flatten(stack) {
   return [stack, ...(stack.children || []).flatMap(flatten)];
 }
 
+function configuredFiles(settings = SETTINGS) {
+  const files = new MemoryFileManager();
+  const directory = "/documents/schedule-ios-widget";
+  files.createDirectory(directory);
+  files.writeString(`${directory}/settings-v1.json`, JSON.stringify({ ...settings, telegramUrl: "" }));
+  return files;
+}
+
 async function runNative({
   selections = [], textInputs = [], runsInWidget = false, widgetFamily = "small", widgetParameter, request,
-  files = new MemoryFileManager(),
+  files = new MemoryFileManager(), now = TIME,
 } = {}) {
   const state = { requests: 0, completed: 0 };
   files.documentsDirectory = () => "/documents";
@@ -634,7 +811,7 @@ async function runNative({
   class Size {
     constructor(width, height) { this.width = width; this.height = height; }
   }
-  const methods = ["semiboldSystemFont", "mediumSystemFont", "regularMonospacedSystemFont", "regularSystemFont"];
+  const methods = ["boldSystemFont", "semiboldSystemFont", "mediumSystemFont", "regularMonospacedSystemFont", "regularSystemFont"];
   const Font = Object.fromEntries(methods.map(method => [method, size => ({ method, size })]));
   await vm.runInNewContext(`(async () => { ${widgetSource}\n })()`, {
     Alert: class {
@@ -648,7 +825,7 @@ async function runNative({
         return selections.shift();
       }
     },
-    Date: class extends Date { static now() { return TIME; } },
+    Date: class extends Date { static now() { return now; } },
     FileManager: { local: () => files },
     ListWidget, Color: NativeColor, Font, Size,
     Request: class {
@@ -699,21 +876,16 @@ const currentDiscipline = fixture.denseMonday.lessons[2].discipline;
 const lockScreenCases = [
   {
     family: "accessoryRectangular",
-    lines: [[`${GROUP} · Пара идёт`, 1], [currentDiscipline, 2], ["10:20–11:50 · Ауд. 205 / 206", 1]],
+    lines: () => [[`${GROUP} · Сейчас`, 1], [shortenDiscipline(currentDiscipline, 44), 2], ["10:20–11:50 · 205 / 206", 1]],
   },
-  { family: "accessoryCircular", lines: [["11:50", 1], ["Идёт", 1]], icon: "calendar" },
-  { family: "accessoryInline", lines: [[`Идёт · до 11:50 · ${currentDiscipline}`, 1]] },
+  { family: "accessoryCircular", lines: () => [["11:50", 1], ["Идёт", 1]], icon: "calendar" },
+  { family: "accessoryInline", lines: () => [[`До 11:50 · ${shortenDiscipline(currentDiscipline, 22)}`, 1]] },
 ];
 
 for (const { family, lines, icon } of lockScreenCases) {
   test(`renders the current lesson in ${family} with system colors`, async () => {
-    const files = new MemoryFileManager();
-    const directory = "/documents/schedule-ios-widget";
-    files.createDirectory(directory);
-    files.writeString(`${directory}/settings-v1.json`, JSON.stringify({ ...SETTINGS, mode: "today", telegramUrl: "" }));
-
     const state = await runNative({
-      files, runsInWidget: true, widgetFamily: family,
+      files: configuredFiles({ ...SETTINGS, mode: "today" }), runsInWidget: true, widgetFamily: family,
       request: async () => response(200, fixture.denseMonday),
     });
 
@@ -721,11 +893,67 @@ for (const { family, lines, icon } of lockScreenCases) {
     assert.equal(state.requests, 1);
     const elements = flatten(state.widget);
     const textNodes = elements.filter(element => element.text);
-    assert.deepEqual(textNodes.map(({ text, lineLimit }) => [text, lineLimit]), lines);
+    assert.deepEqual(textNodes.map(({ text, lineLimit }) => [text, lineLimit]), lines());
     assert.deepEqual(elements.filter(element => element.image).map(element => element.image), icon ? [icon] : []);
     assert.ok(elements.every(element => element.textColor === undefined && element.tintColor === undefined));
   });
 }
+
+test("the Medium renderer shows tomorrow's rows, freshness and pair count in the automatic mode", async () => {
+  const tomorrow = dayWithLessons(fixture.emptyTuesday.date, fixture.denseMonday.lessons.slice(4));
+  const state = await runNative({
+    files: configuredFiles(),
+    runsInWidget: true,
+    widgetFamily: "medium",
+    now: Date.parse("2026-12-07T17:00:00Z"),
+    request: async (url) => response(200, url.searchParams.get("date") === DATE ? fixture.denseMonday : tomorrow),
+  });
+
+  assert.equal(state.requests, 2);
+  const texts = flatten(state.widget).map(element => element.text).filter(Boolean);
+  assert.ok(texts.some(text => /^завтра(?=$|[\s,·])/iu.test(text)));
+  assert.ok(texts.some(text => text.includes("Материаловедение")));
+  assert.ok(texts.some(text => /Актуально/iu.test(text)));
+  assert.ok(texts.some(text => /3 пары/iu.test(text)));
+  assert.ok(!texts.some(text => text.includes("История архитектуры")));
+});
+
+test("the Small renderer keeps the ended state secondary when no later lesson is shown", async () => {
+  const state = await runNative({
+    files: configuredFiles({ ...SETTINGS, mode: "today" }),
+    runsInWidget: true,
+    now: Date.parse("2026-12-07T17:00:00Z"),
+    request: async () => response(200, fixture.denseMonday),
+  });
+  const elements = flatten(state.widget);
+  const ended = elements.find(element => element.text === "Пары завершены");
+  assert.equal(ended?.font.size, 11);
+  assert.ok(!elements.some(element => element.text === "Все пары закончились"));
+});
+
+test("the Large renderer places both day sections inside its compact iPhone height budget", async () => {
+  const today = dayWithLessons(DATE, fixture.denseMonday.lessons.slice(0, 6));
+  const tomorrow = dayWithLessons(fixture.emptyTuesday.date, fixture.denseMonday.lessons.slice(3));
+  const state = await runNative({
+    files: configuredFiles(),
+    runsInWidget: true,
+    widgetFamily: "large",
+    request: async (url) => response(200, url.searchParams.get("date") === DATE ? today : tomorrow),
+  });
+
+  assert.equal(state.requests, 2);
+  const texts = flatten(state.widget).map(element => element.text).filter(Boolean);
+  assert.ok(texts.includes(GROUP));
+  assert.ok(texts.indexOf(GROUP) < texts.indexOf("Сегодня"));
+  assert.ok(texts.indexOf("Сегодня") < texts.indexOf("История архитектуры"));
+  assert.ok(texts.indexOf("История архитектуры") < texts.indexOf("Завтра"));
+  assert.ok(texts.indexOf("Завтра") < texts.indexOf("Основы геодезии"));
+  assert.ok(!texts.some(text => /Скрыто/iu.test(text)));
+
+  const [top, , bottom] = state.widget.padding;
+  const usedHeight = state.widget.children.reduce((sum, element) => sum + (element.size?.height ?? element.spacer ?? 0), top + bottom);
+  assert.ok(usedHeight <= homeWidgetHeight("large"), `Fixed layout uses ${usedHeight}pt`);
+});
 
 test("a new home widget prompts setup and opens the Scriptable script on tap", async () => {
   const state = await runNative({ runsInWidget: true });

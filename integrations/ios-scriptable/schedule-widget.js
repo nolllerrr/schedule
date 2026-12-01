@@ -308,13 +308,96 @@ function shortDate(date) {
   return `${date.slice(8, 10)}.${date.slice(5, 7)}`;
 }
 
-function lessonRow(lesson, now, timezone) {
+const DISCIPLINE_NAMES = new Map([
+  ["основы финансовой грамотности", "основы фин. грамотности"],
+  ["системное программирование", "сист. прогр."],
+  ["подготовка и тестирование", "под. и тест."],
+  ["подготовка и тестирование программных модулей", "под. и тест."],
+  ["поддержка и тестирование", "под. и тест."],
+  ["поддержка и тестирование программных модулей", "под. и тест."],
+]);
+
+const DISCIPLINE_WORDS = new Map([
+  ["английский", "англ."], ["архитектурное", "архит."], ["вычислительная", "вычисл."],
+  ["государственное", "гос."], ["государственный", "гос."], ["дополнительное", "доп."],
+  ["информационное", "информ."], ["информационные", "информ."], ["искусственный", "искусств."],
+  ["конструирование", "конструир."], ["математическая", "матем."], ["машинное", "машин."],
+  ["машинного", "машин."], ["многофункциональных", "многофункц."], ["моделирование", "моделир."],
+  ["обеспечение", "обесп."], ["образовательные", "образов."], ["обучение", "обуч."],
+  ["обучения", "обуч."], ["общественных", "обществ."], ["операционные", "операц."],
+  ["практическая", "практ."], ["практическое", "практ."], ["прикладная", "прикл."],
+  ["программирование", "прогр."], ["программное", "прогр."], ["программных", "прогр."],
+  ["проектирование", "проект."], ["профессиональная", "проф."], ["профессиональной", "проф."],
+  ["профессиональные", "проф."], ["психологическая", "психол."], ["разработка", "разраб."],
+  ["строительные", "строит."], ["строительное", "строит."], ["технологические", "технол."],
+  ["технология", "технол."], ["технологий", "технол."], ["техническая", "техн."],
+  ["тестирование", "тест."], ["управление", "упр."], ["физическая", "физ."],
+  ["финансовая", "фин."], ["финансовой", "фин."], ["экономическая", "экон."],
+]);
+
+const DISCIPLINE_CONNECTOR = /^(?:а|без|в|во|для|до|за|и|из|или|к|на|о|об|от|по|под|при|с|со|у|через|д\/о)$/iu;
+
+function disciplineCase(source, short) {
+  if (source === source.toUpperCase()) return short.toUpperCase();
+  return /^[\p{Lu}]/u.test(source) ? short[0].toUpperCase() + short.slice(1) : short;
+}
+
+function abbreviateDiscipline(title) {
+  const known = DISCIPLINE_NAMES.get(title.toLowerCase());
+  if (known) return disciplineCase(title, known);
+  return title.replace(/(?<![\p{L}.])[\p{L}]+(?![\p{L}.])/gu, word => {
+    const short = DISCIPLINE_WORDS.get(word.toLowerCase());
+    return short ? disciplineCase(word, short) : word;
+  });
+}
+
+function fitDisciplineWords(title, budget) {
+  if (title.length <= budget) return title;
+  const words = title.split(" ");
+  const prefix = [];
+  let width = 0;
+  for (const word of words) {
+    if (width + word.length + (prefix.length ? 1 : 0) > budget) break;
+    width += word.length + (prefix.length ? 1 : 0);
+    prefix.push(word);
+  }
+  while (DISCIPLINE_CONNECTOR.test(prefix.at(-1) || "")) prefix.pop();
+  return prefix.join(" ") || words.find(word => !DISCIPLINE_CONNECTOR.test(word)) || words[0];
+}
+
+function shortenDiscipline(value, budget) {
+  const title = value.trim().replace(/\s+/gu, " ");
+  const known = DISCIPLINE_NAMES.get(title.toLowerCase());
+  if (known) return fitDisciplineWords(disciplineCase(title, known), budget);
+  if (title.length <= budget) return title;
+
+  const parts = title.split(" / ").map(abbreviateDiscipline);
+  const abbreviated = parts.join(" / ");
+  if (abbreviated.length <= budget) return abbreviated;
+
+  const visible = Math.min(parts.length, Math.max(1, Math.floor((budget + 3) / 10)));
+  const hidden = parts.length > visible ? ` +${parts.length - visible}` : "";
+  const ordered = parts.slice(0, visible).map((part, index) => ({ part, index }))
+    .sort((left, right) => left.part.length - right.part.length);
+  let remaining = budget - 3 * (visible - 1) - hidden.length;
+  const shortened = [];
+  for (const [position, { part, index }] of ordered.entries()) {
+    const item = fitDisciplineWords(part, Math.floor(remaining / (visible - position)));
+    shortened[index] = item;
+    remaining -= item.length;
+  }
+  return shortened.join(" / ") + hidden;
+}
+
+function lessonRow(lesson, now, timezone, budget) {
   const time = value => value === null ? "" : timeAt(instant(value), timezone);
   const distinctDetails = [...new Set(lesson.segments.map(segment =>
     [segment.room && `Ауд. ${segment.room}`, segment.teacher].filter(Boolean).join(" · ")).filter(Boolean))];
+  const discipline = lesson.discipline.trim() || "Дисциплина уточняется";
   return {
+    date: lesson.date,
     label: lesson.label || (lesson.number === null ? "Занятие" : `${lesson.number} пара`),
-    discipline: lesson.discipline.trim() || "Дисциплина уточняется", room: lesson.room || "", teacher: lesson.teacher || "",
+    discipline, shortDiscipline: shortenDiscipline(discipline, budget), room: lesson.room || "", teacher: lesson.teacher || "",
     start: time(lesson.start_at), end: Number.isFinite(lessonEnd(lesson)) ? time(lesson.end_at) : "",
     state: lessonState(lesson, now), replacement: lesson.replacement || "",
     dateLabel: shortDate(lesson.date), detail: distinctDetails.length > 1 ? distinctDetails.join(" / ") : "",
@@ -322,9 +405,65 @@ function lessonRow(lesson, now, timezone) {
 }
 
 function visibleLessons(lessons, focus, limit) {
+  if (limit <= 0) return [];
   const index = lessons.indexOf(focus);
   const offset = index < limit ? 0 : Math.min(index - 1, lessons.length - limit);
   return lessons.slice(offset, offset + limit);
+}
+
+// The renderer uses these same heights for its fixed rows and section headers.
+const MEDIUM_LAYOUT = { padding: 8, header: 24, headerGap: 3, row: 15, footerGap: 1, footer: 14 };
+const LARGE_LAYOUT = { padding: 12, header: 23, status: 15, sectionGap: 5, section: 19, row: 17, detailedRow: 26, footerGap: 3, footer: 15 };
+
+// iPhone sizes in points from https://developer.apple.com/design/human-interface-guidelines/widgets#iOS-dimensions
+// In each entry: screen width, screen height, Medium height, Large height.
+const IPHONE_WIDGET_HEIGHTS = [
+  [430, 932, 170, 382], [428, 926, 170, 382], [414, 896, 169, 379], [414, 736, 157, 357],
+  [393, 852, 158, 354], [390, 844, 158, 354], [375, 812, 155, 345], [375, 667, 148, 324],
+  [360, 780, 155, 345], [320, 568, 141, 311],
+];
+
+function homeWidgetHeight(family, screen) {
+  const column = family === "medium" ? 2 : 3;
+  if (!screen) return family === "medium" ? 148 : 324;
+  const width = Math.round(Math.min(screen.width, screen.height));
+  const height = Math.round(Math.max(screen.width, screen.height));
+  const exact = IPHONE_WIDGET_HEIGHTS.find(size => size[0] === width && size[1] === height);
+  if (exact) return exact[column];
+  const supported = IPHONE_WIDGET_HEIGHTS.filter(size => size[0] <= width && size[1] <= height);
+  return supported.length ? Math.max(...supported.map(size => size[column])) : IPHONE_WIDGET_HEIGHTS.at(-1)[column];
+}
+
+function mediumCanShowTomorrow(lessons, now) {
+  return lessons.every(lesson => lessonState(lesson, now) === "finished");
+}
+
+function lessonCountLabel(lessons) {
+  const pairs = lessons.filter(lesson => lesson.number !== null).length;
+  const count = pairs || lessons.length;
+  const words = pairs || !count ? ["пара", "пары", "пар"] : ["занятие", "занятия", "занятий"];
+  const form = count % 100 >= 11 && count % 100 <= 14 ? 2 : count % 10 === 1 ? 0 : count % 10 >= 2 && count % 10 <= 4 ? 1 : 2;
+  return `${count} ${words[form]}`;
+}
+
+function largeWidgetRows({ lessons, following, focus, height, status, makeRow }) {
+  const layout = LARGE_LAYOUT;
+  const sections = following ? [lessons, following] : [lessons];
+  const free = height - 2 * layout.padding - layout.header - (status ? layout.status : 0) -
+    sections.length * (layout.sectionGap + layout.section) - layout.footerGap - layout.footer -
+    sections.filter(items => !items.length).length * layout.row;
+  const capacity = Math.max(0, Math.floor(free / layout.row));
+  const followingCount = following && capacity > 1 ? Math.min(following.length, Math.max(capacity - lessons.length, Math.floor(capacity / 3))) : 0;
+  const rows = visibleLessons(lessons, focus, capacity - followingCount).map(makeRow);
+  const tomorrowRows = (following || []).slice(0, followingCount).map(makeRow);
+  const detailCapacity = Math.max(0, Math.floor((free - (rows.length + tomorrowRows.length) * layout.row) / (layout.detailedRow - layout.row)));
+  const details = [...rows, ...tomorrowRows].filter(row => row.teacher || row.detail || row.replacement);
+  // Expand the active lesson and the nearest upcoming lesson before filling the rest in display order.
+  const currentDetail = details.find(row => row.state === "current");
+  const nextDetail = details.find(row => row.state === "upcoming");
+  const detailed = new Set([...new Set([currentDetail, nextDetail, ...details].filter(Boolean))].slice(0, detailCapacity));
+  for (const row of [...rows, ...tomorrowRows]) row.detailed = detailed.has(row);
+  return { rows, tomorrowRows, hidden: lessons.length - rows.length, tomorrowHidden: (following?.length || 0) - tomorrowRows.length };
 }
 
 const ISSUE_LABELS = {
@@ -332,73 +471,104 @@ const ISSUE_LABELS = {
   setup: ["Откройте скрипт для настройки", "Настройка"], parameter: ["Проверьте параметр виджета", "Параметр"],
 };
 
-function buildViewModel({ family, settings, today = null, tomorrow = null, next = null, alternative = null, now, issue = null }) {
+function buildViewModel({ family, settings, today = null, tomorrow = null, next = null, alternative = null, now, issue = null,
+  height = homeWidgetHeight(family) }) {
   const timezone = settings.timezone || DEFAULTS.timezone;
   const todayDate = dateAt(now, timezone);
   const tomorrowDate = shiftDate(todayDate, 1);
   const tomorrowMode = settings.mode === "tomorrow";
   const auto = !tomorrowMode && settings.mode !== "today";
-  const displayDate = tomorrowMode ? tomorrowDate : todayDate;
-  const primary = tomorrowMode ? tomorrow : today;
-  const mainDay = primary?.data?.date === displayDate ? primary.data : null;
+  const todayDay = today?.data?.date === todayDate ? today.data : null;
   const followingDay = tomorrow?.data?.date === tomorrowDate ? tomorrow.data : null;
-  const lessons = selectLessons(mainDay?.lessons || [], settings.subgroup);
+  const todayLessons = selectLessons(todayDay?.lessons || [], settings.subgroup);
   const tomorrowLessons = selectLessons(followingDay?.lessons || [], settings.subgroup);
+  const displayTomorrow = tomorrowMode || (family === "medium" && auto && todayDay && tomorrowLessons.length > 0 &&
+    mediumCanShowTomorrow(todayLessons, now));
+  const displayDate = displayTomorrow ? tomorrowDate : todayDate;
+  const primary = displayTomorrow ? tomorrow : today;
+  const mainDay = displayTomorrow ? followingDay : todayDay;
+  const lessons = displayTomorrow ? tomorrowLessons : todayLessons;
   const current = lessons.find(lesson => lessonState(lesson, now) === "current");
   const unknown = lessons.find(lesson => lessonState(lesson, now) === "unknown");
   const localNext = upcomingLessons(lessons, now)[0];
+  const dayFinished = lessons.length > 0 && !current && !localNext && !unknown;
   const remoteNext = next?.data?.date === todayDate && next.data.next ? selectLessons([next.data.next], settings.subgroup)[0] : null;
   const alternativeNext = alternative?.lesson;
   const alternativeCurrent = !mainDay && alternativeNext?.date === todayDate && lessonState(alternativeNext, now) === "current" ? alternativeNext : null;
-  const future = auto ? upcomingLessons([...tomorrowLessons, ...[remoteNext, alternativeNext].filter(Boolean)], now)[0] : null;
+  const future = auto && !displayTomorrow ? upcomingLessons([...tomorrowLessons, ...[remoteNext, alternativeNext].filter(Boolean)], now)[0] : null;
   const nearest = localNext || future;
   const compact = family === "small" || family.startsWith("accessory");
   const focusLesson = current || localNext || (compact ? alternativeCurrent || future || unknown : unknown);
-  const focus = focusLesson ? lessonRow(focusLesson, now, timezone) : null;
-  const hasTomorrow = family === "large" && !tomorrowMode && !!tomorrow;
-  const limit = family === "medium" ? 5 : hasTomorrow ? 6 : 7;
-  const rows = compact ? [] : visibleLessons(lessons, current || localNext, limit);
-  const tomorrowLimit = Math.min(3, 7 - rows.length);
-  const tomorrowRows = hasTomorrow ? tomorrowLessons.slice(0, tomorrowLimit) : [];
+  const budget = family === "accessoryInline" ? 22 : family === "accessoryRectangular" ? 44 : family === "small" ? 31 : 33;
+  const makeRow = lesson => lessonRow(lesson, now, timezone, budget);
+  const focus = focusLesson ? makeRow(focusLesson) : null;
+  const hasTomorrow = family === "large" && !tomorrowMode && !issue;
   const nextRecord = nearest === remoteNext ? next : nearest && nearest === alternativeNext ? alternative.record : tomorrow;
   const displayRecord = compact && focusLesson && !lessons.includes(focusLesson) ?
-    (focusLesson === alternativeCurrent ? alternative.record : nextRecord) : primary;
+    (focusLesson === alternativeCurrent ? alternative.record : nextRecord) : mainDay ? primary : null;
   const displayed = [displayRecord, ...(hasTomorrow && followingDay ? [tomorrow] : []),
     ...(future && nearest === future ? [nextRecord] : [])].filter(record => record?.data);
   const sourceFailed = displayed.some(record => record.data.freshness.source_status === "unavailable");
   const stale = displayed.some(record => record.data.freshness.status === "stale" || record.issue || now - record.checkedAt >= 45 * MINUTE);
   const sourceUnknown = displayed.some(record => record.data.freshness.status === "unknown");
   const checkedAt = displayRecord?.data && displayRecord.checkedAt;
-  const resolvedIssue = issue || primary?.issue || displayRecord?.issue || (hasTomorrow && tomorrow.issue) || (auto && next?.issue);
+  const secondaryIssue = hasTomorrow || family === "medium" ? (displayTomorrow ? today?.issue : tomorrow?.issue) : null;
+  const resolvedIssue = issue || primary?.issue || displayRecord?.issue || secondaryIssue || (auto && !displayTomorrow && next?.issue);
   const [issueLabel, issueShortLabel] = ISSUE_LABELS[resolvedIssue] || ["", ""];
-  const dateText = tomorrowMode ? "Завтра" : "Сегодня";
+  const dateText = displayTomorrow ? "Завтра" : "Сегодня";
   let stateLabel;
   if (resolvedIssue === "setup") stateLabel = "Виджет не настроен";
   else if (resolvedIssue === "parameter") stateLabel = "Ошибка настройки виджета";
   else if (current || compact && alternativeCurrent) stateLabel = "Пара идёт";
-  else if (localNext || compact && !mainDay && future) stateLabel = tomorrowMode ? "Первая пара завтра" : "Следующая пара";
+  else if (localNext || compact && !mainDay && future) stateLabel = displayTomorrow ? "Первая пара завтра" : "Следующая пара";
   else if (!mainDay) stateLabel = "Расписание недоступно";
   else if (mainDay.status === "not_published") stateLabel = "Расписание не опубликовано";
   else if (!lessons.length) stateLabel = `${dateText} нет занятий`;
   else if (unknown) stateLabel = "Время уточняется";
   else stateLabel = "Все пары закончились";
+  const tomorrowMessage = !followingDay ? "Нет данных" : followingDay.status === "not_published" ?
+    "Не опубликовано" : tomorrowLessons.length ? "" : "Нет занятий";
   const nextLabel = nearest ? ["Далее", nearest.date !== displayDate && shortDate(nearest.date),
     timeAt(instant(nearest.start_at), timezone), nearest.discipline].filter(Boolean).join(" · ") : "";
-  const boundaries = [midnightAfter(now, timezone), ...[...lessons, ...tomorrowLessons, ...[nearest, alternativeCurrent].filter(Boolean)]
+  const relativeFocus = focus?.state === "current" ? "Сейчас" : focus?.date === todayDate ? "Сегодня" : focus?.date === tomorrowDate ? "Завтра" : "";
+  const focusLabel = focus ? (relativeFocus ? `${relativeFocus} · ${focus.label}` : "Следующая пара").toUpperCase() : "";
+  const statusLabel = [current ? `Сейчас · ${current.label}` : "", nearest ? ["Далее", nearest.date !== displayDate && shortDate(nearest.date),
+    current && nearest.label, timeAt(instant(nearest.start_at), timezone), !current && shortenDiscipline(nearest.discipline, 32)]
+    .filter(Boolean).join(" · ") : ""]
+    .filter(Boolean).join("  /  ");
+  let rows = [];
+  let tomorrowRows = [];
+  let hidden = 0;
+  let tomorrowHidden = 0;
+  let mediumHint = "";
+  if (family === "medium") {
+    const layout = MEDIUM_LAYOUT;
+    if (!displayTomorrow && future && !current && !localNext && !unknown) mediumHint = statusLabel;
+    const free = height - (2 * layout.padding + layout.header + layout.headerGap + layout.footerGap + layout.footer) -
+      (mediumHint ? layout.row : 0);
+    const capacity = Math.max(0, Math.floor(free / layout.row));
+    rows = visibleLessons(lessons, current || localNext, capacity).map(makeRow);
+    hidden = lessons.length - rows.length;
+  } else if (family === "large") {
+    ({ rows, tomorrowRows, hidden, tomorrowHidden } = largeWidgetRows({ lessons, following: hasTomorrow ? tomorrowLessons : null,
+      focus: current || localNext, height, status: statusLabel, makeRow }));
+  }
+  const boundaries = [midnightAfter(now, timezone), ...[...todayLessons, ...tomorrowLessons, ...[nearest, alternativeCurrent].filter(Boolean)]
     .flatMap(lesson => [instant(lesson.start_at), lessonEnd(lesson)]).filter(value => value > now)];
   boundaries.push(primary?.retryAt > now ? primary.retryAt : now + CHECK_INTERVAL);
   const group = mainDay?.group.name || settings.group || "";
   return {
     family, group: group + (group && settings.subgroup ? ` · ${settings.subgroup}` : ""),
-    dateLabel: shortDate(displayDate), title: dateText, stateLabel, issueLabel, issueShortLabel,
+    dateLabel: shortDate(displayDate), title: dateText, stateLabel, statusLabel, mediumHint, issueLabel, issueShortLabel, focusLabel,
     updatedLabel: checkedAt ? `Проверено ${shortDate(dateAt(checkedAt, timezone))} ${timeAt(checkedAt, timezone)}` : "",
     sourceLabel: sourceFailed ? "Источник недоступен" : stale ? "Данные устарели" : sourceUnknown ? "Актуальность неизвестна" : "",
     sourceShortLabel: sourceFailed ? "Сбой источника" : stale ? "Устарело" : sourceUnknown ? "Не проверено" : "",
-    focus, rows: rows.map(lesson => lessonRow(lesson, now, timezone)), hidden: compact ? 0 : lessons.length - rows.length,
-    tomorrowLabel: hasTomorrow ? `Завтра · ${!followingDay ? "Нет данных" : followingDay.status === "not_published" ?
-      "Не опубликовано" : tomorrowLessons.length ? shortDate(tomorrowDate) : "Нет занятий"}` : "",
-    tomorrowRows: tomorrowRows.map(lesson => lessonRow(lesson, now, timezone)),
-    tomorrowHidden: hasTomorrow ? tomorrowLessons.length - tomorrowRows.length : 0,
+    freshnessLabel: issueShortLabel || (sourceFailed ? "Сбой источника" : stale ? "Устарело" : sourceUnknown ? "Не проверено" :
+      displayed.length ? "Актуально" : "Данных нет"),
+    countLabel: lessonCountLabel(lessons), dayFinished, focus, rows, hidden,
+    tomorrowLabel: hasTomorrow ? `Завтра · ${tomorrowMessage || shortDate(tomorrowDate)}` : "",
+    tomorrowMessage,
+    tomorrowRows, tomorrowHidden, tomorrowDateLabel: hasTomorrow ? shortDate(tomorrowDate) : "",
     nextLabel, refreshAt: new Date(Math.max(now + MINUTE, Math.min(...boundaries))),
   };
 }
@@ -438,12 +608,15 @@ async function loadSchedule({ family, settings, cache, request, now, force = fal
 
   const tomorrowDate = shiftDate(todayDate, 1);
   const blocked = !!primary?.issue;
-  let tomorrow = family === "large" ? await day(tomorrowDate, blocked) : null;
   const todayLessons = selectLessons(primary?.data?.lessons || [], settings.subgroup);
+  const mediumTomorrow = family === "medium" && settings.mode !== "today" && primary?.data && mediumCanShowTomorrow(todayLessons, now);
+  let tomorrow = family === "large" || mediumTomorrow ? await day(tomorrowDate, blocked) : null;
+  const tomorrowLessons = selectLessons(tomorrow?.data?.lessons || [], settings.subgroup);
+  if (mediumTomorrow && tomorrowLessons.length) return { settings: updatedSettings, today: primary, tomorrow };
   if (settings.mode === "today" || upcomingLessons(todayLessons, now).length) {
     return { settings: updatedSettings, today: primary, tomorrow };
   }
-  const upcomingTomorrow = upcomingLessons(selectLessons(tomorrow?.data?.lessons || [], settings.subgroup), now);
+  const upcomingTomorrow = upcomingLessons(tomorrowLessons, now);
   if (upcomingTomorrow.length && upcomingTomorrow[0].date === tomorrowDate && !settings.subgroup &&
       !todayLessons.some(lesson => lessonState(lesson, now) === "unknown")) {
     return { settings: updatedSettings, today: primary, tomorrow };
@@ -584,7 +757,7 @@ async function configure(settings, cache, files, folder) {
   await tell("Настройки сохранены", `Группа ${group}. Добавьте виджет Scriptable и выберите этот скрипт.`);
 }
 
-function demoSchedule(family, theme, scenario = "current") {
+function demoSchedule(family, theme, scenario = "current", height) {
   const date = "2026-12-01";
   const nextDate = "2026-12-02";
   const timezone = DEFAULTS.timezone;
@@ -612,7 +785,7 @@ function demoSchedule(family, theme, scenario = "current") {
   const tomorrow = { data: { group, timezone, date: nextDate, status: "available", lessons: tomorrowLessons, freshness },
     checkedAt: today.checkedAt, issue: today.issue };
   const settings = { ...DEFAULTS, group: group.id, timezone, theme };
-  return { settings, model: buildViewModel({ family, settings, today, tomorrow, now }) };
+  return { settings, model: buildViewModel({ family, settings, today, tomorrow, now, height }) };
 }
 
 async function previewFamily() {
@@ -625,6 +798,13 @@ async function showPreview(model, settings) {
   if (!await presentWidget(renderWidget(model, settings), model.family)) {
     await tell("Размер недоступен", "В этой версии Scriptable нет предпросмотра выбранного виджета.");
   }
+}
+
+function scriptableWidgetHeight(family) {
+  if (family !== "medium" && family !== "large") return undefined;
+  if (typeof Device === "undefined") return homeWidgetHeight(family);
+  if (Device.isPad?.()) return family === "medium" ? 120 : 260;
+  return homeWidgetHeight(family, Device.screenSize());
 }
 
 async function runScriptable() {
@@ -644,7 +824,7 @@ async function runScriptable() {
       }
       if (!settings.apiBase || !settings.group) issue ||= "setup";
       const schedule = issue ? { settings } : await loadSchedule({ family, settings, cache, request: scriptableRequest, now: Date.now() });
-      const model = buildViewModel({ family, ...schedule, now: Date.now(), issue });
+      const model = buildViewModel({ family, ...schedule, now: Date.now(), issue, height: scriptableWidgetHeight(family) });
       const widget = renderWidget(model, { ...settings, telegramUrl: issue ? "" : settings.telegramUrl });
       if (issue || !settings.telegramUrl) widget.url = URLScheme.forRunningScript();
       Script.setWidget(widget);
@@ -659,7 +839,7 @@ async function runScriptable() {
       const family = await previewFamily();
       if (!family) return;
       const schedule = await loadSchedule({ family, settings: saved, cache, request: scriptableRequest, now: Date.now(), force: true });
-      return await showPreview(buildViewModel({ family, ...schedule, now: Date.now() }), schedule.settings);
+      return await showPreview(buildViewModel({ family, ...schedule, now: Date.now(), height: scriptableWidgetHeight(family) }), schedule.settings);
     }
     if (action === 2) {
       const scenario = ["current", "finished", "unpublished", "offline"][await optionsAlert("Демо без сети", "Синтетические данные",
@@ -669,7 +849,7 @@ async function runScriptable() {
       if (!family) return;
       const theme = THEMES[await optionsAlert("Тема предпросмотра", "", ["Как в системе", "Светлая", "Тёмная"])];
       if (!theme) return;
-      const { model, settings } = demoSchedule(family, theme, scenario);
+      const { model, settings } = demoSchedule(family, theme, scenario, scriptableWidgetHeight(family));
       return await showPreview(model, settings);
     }
   } finally {
@@ -694,13 +874,14 @@ function widgetPalette(theme) {
     return Color.dynamic(new Color(light), new Color(dark));
   };
   return {
-    background: color("#F6F8FC", "#151A23"),
-    primary: color("#141D2D", "#F0F4FA"),
-    secondary: color("#4F6078", "#B2BDCE"),
-    finished: color("#586980", "#A3B0C3"),
-    accent: color("#174C9F", "#9AC1FF"),
-    selection: color("#E2ECFF", "#203655"),
-    warning: color("#804509", "#FFCC85"),
+    background: color("#F6F8FC", "#131923"),
+    primary: color("#172238", "#F2F6FC"),
+    secondary: color("#53637B", "#B1BED0"),
+    finished: color("#627189", "#A0ADC0"),
+    accent: color("#174CA2", "#A7C8FF"),
+    selection: color("#E4EEFF", "#212F47"),
+    success: color("#246854", "#9BDBC5"),
+    warning: color("#82480F", "#FFD394"),
   };
 }
 
@@ -713,11 +894,12 @@ function widgetText(parent, value, font, color, lines = 1) {
   return text;
 }
 
-function widgetHorizontal(parent, spacing = 0) {
+function widgetHorizontal(parent, spacing = 0, height = 0) {
   const stack = parent.addStack();
   stack.layoutHorizontally();
   stack.centerAlignContent();
   stack.spacing = spacing;
+  if (height) stack.size = new Size(0, height);
   return stack;
 }
 
@@ -750,20 +932,17 @@ function widgetDayFinished(model) {
     (!focus || focus.state === "finished" || focus.dateLabel !== model.dateLabel);
 }
 
-function widgetHeader(widget, model, colors, small = false) {
-  const header = widgetHorizontal(widget, 5);
-  widgetSymbol(header, "calendar", colors.accent, small ? 12 : 13);
-  widgetText(
-    header, model.group || "Расписание", Font.semiboldSystemFont(small ? 16 : 17), colors.primary,
-  );
+function widgetColumn(parent, width) {
+  const column = parent.addStack();
+  column.size = new Size(width, 0);
+  return column;
+}
+
+function widgetTitle(parent, title, trailing, colors, height, fontSize) {
+  const header = widgetHorizontal(parent, 5, height);
+  widgetText(header, title, Font.boldSystemFont(fontSize), colors.primary);
   header.addSpacer(null);
-  if (!small && model.title) {
-    const date = widgetJoin(model.title, model.dateLabel);
-    const dateColumn = header.addStack();
-    dateColumn.size = new Size(108, 0);
-    dateColumn.addSpacer(null);
-    widgetText(dateColumn, date, Font.mediumSystemFont(11), colors.secondary);
-  }
+  if (trailing) widgetText(header, trailing, Font.mediumSystemFont(11), colors.secondary);
 }
 
 function widgetSlotLabel(lesson) {
@@ -773,168 +952,153 @@ function widgetSlotLabel(lesson) {
   return lesson.label;
 }
 
-function widgetCompactLesson(parent, lesson, colors) {
-  const row = widgetHorizontal(parent, 5);
-  row.size = new Size(0, 15);
+function widgetAgendaRow(parent, lesson, colors, height, showRange = false) {
+  const row = widgetHorizontal(parent, 5, height);
   row.setPadding(0, 4, 0, 4);
   const color = widgetLessonColor(lesson, colors);
   if (lesson.state === "current") {
     row.backgroundColor = colors.selection;
     row.cornerRadius = 5;
   }
-  const slot = row.addStack();
-  slot.size = new Size(27, 0);
-  widgetText(slot, widgetSlotLabel(lesson), Font.mediumSystemFont(10), color);
-  const time = row.addStack();
-  time.size = new Size(35, 0);
-  widgetText(time, lesson.start || "—", Font.regularMonospacedSystemFont(10), color);
-  widgetText(row, lesson.discipline, Font.mediumSystemFont(11), color);
+  const slot = widgetColumn(row, 27);
+  widgetText(slot, widgetSlotLabel(lesson), Font.semiboldSystemFont(11), color);
+  const time = widgetColumn(row, showRange ? 70 : 39);
+  const start = lesson.start || "—";
+  widgetText(time, showRange && lesson.end ? widgetRange(lesson) : start, Font.regularMonospacedSystemFont(10), color);
+  widgetText(row, showRange ? lesson.discipline : lesson.shortDiscipline, Font.mediumSystemFont(11), color);
   row.addSpacer(null);
-  if (lesson.room) {
-    const room = row.addStack();
-    room.size = new Size(54, 0);
-    room.addSpacer(null);
-    widgetText(room, lesson.room, Font.regularSystemFont(10), color);
-  }
+  const room = widgetColumn(row, 54);
+  room.addSpacer(null);
+  widgetText(room, lesson.room || "—", Font.regularSystemFont(11), color);
 }
 
 function widgetDetailedLesson(parent, lesson, colors) {
-  const row = widgetHorizontal(parent, 8);
-  row.size = new Size(0, 26);
+  const row = widgetHorizontal(parent, 7, LARGE_LAYOUT.detailedRow);
   row.setPadding(0, 4, 0, 4);
   const color = widgetLessonColor(lesson, colors);
   if (lesson.state === "current") {
     row.backgroundColor = colors.selection;
-    row.cornerRadius = 6;
+    row.cornerRadius = 5;
   }
-  const slot = row.addStack();
+  const slot = widgetColumn(row, 74);
   slot.layoutVertically();
-  slot.size = new Size(76, 0);
-  widgetText(slot, lesson.label, Font.semiboldSystemFont(10), color);
+  widgetText(slot, lesson.label, Font.semiboldSystemFont(11), color);
   widgetText(slot, widgetRange(lesson), Font.regularMonospacedSystemFont(10), color);
   const body = row.addStack();
   body.layoutVertically();
-  const emphasis = lesson.state === "current" ? Font.semiboldSystemFont(11) : Font.mediumSystemFont(11);
-  widgetText(body, lesson.discipline, emphasis, color);
-  const room = lesson.room ? `Ауд. ${lesson.room}` : "";
+  widgetText(body, lesson.discipline, Font.mediumSystemFont(11), color);
+  const room = lesson.room ? "Ауд. " + lesson.room : "";
   const detail = widgetJoin(lesson.replacement, lesson.detail || widgetJoin(room, lesson.teacher));
-  if (detail) widgetText(body, detail, Font.regularSystemFont(10), colors.secondary);
+  if (detail) widgetText(body, detail, Font.regularSystemFont(10), lesson.state === "finished" ? colors.finished : colors.secondary);
   row.addSpacer(null);
 }
 
-function widgetFooter(widget, model, colors, hidden = 0, compact = false) {
-  const short = compact || hidden > 0;
-  const issue = short && model.issueShortLabel || model.issueLabel;
-  const source = short && model.sourceShortLabel || model.sourceLabel;
-  const warning = compact ? issue || source : widgetJoin(issue, source);
+function widgetFooter(widget, model, colors, { height = 0, trailing = "", compact = false } = {}) {
+  const warning = model.issueShortLabel || model.sourceShortLabel;
+  const status = compact ? warning : model.freshnessLabel;
   const updated = compact && warning ? model.updatedLabel.replace(/^Проверено\s+/u, "") : model.updatedLabel;
-  if (!warning && !updated && !hidden) return;
+  if (!status && !updated && !trailing) return;
   widget.addSpacer(null);
-  const footer = widgetHorizontal(widget, 4);
-  const font = Font.regularSystemFont(compact ? 9 : 10);
-  if (warning) widgetText(footer, warning, font, colors.warning);
-  if (updated) {
-    let time = footer;
-    if (warning) {
-      footer.addSpacer(null);
-      time = footer.addStack();
-      time.size = new Size(compact ? 60 : 108, 0);
-      time.addSpacer(null);
-    }
-    widgetText(time, updated, font, colors.secondary);
+  const footer = widgetHorizontal(widget, 4, height);
+  if (status) {
+    const color = warning ? colors.warning : status === "Актуально" ? colors.success : colors.secondary;
+    widgetText(footer, compact ? status : "● " + status, Font.mediumSystemFont(compact ? 9 : 10), color);
   }
-  if (hidden) {
-    if (!warning || !updated) footer.addSpacer(null);
-    const counter = footer.addStack();
-    counter.size = new Size(54, 0);
-    counter.addSpacer(null);
-    widgetText(counter, `Скрыто ${hidden}`, Font.mediumSystemFont(10), colors.secondary);
+  footer.addSpacer(null);
+  if (updated) {
+    widgetText(footer, updated, Font.regularSystemFont(9), colors.secondary);
+  }
+  if (trailing) {
+    if (updated) footer.addSpacer(null);
+    widgetText(footer, trailing, Font.semiboldSystemFont(10), colors.secondary);
   }
 }
 
 function widgetSmall(widget, model, colors) {
-  widgetHeader(widget, model, colors, true);
-  widget.addSpacer(5);
+  const heading = widgetHorizontal(widget, 5, 18);
+  widgetText(heading, model.group || "Расписание", Font.boldSystemFont(15), colors.primary);
+  heading.addSpacer(null);
+  if (model.group) widgetSymbol(heading, "graduationcap", colors.accent, 15);
+  widget.addSpacer(4);
+  const card = widget.addStack();
+  card.layoutVertically();
+  card.setPadding(4, 7, 4, 7);
+  card.cornerRadius = 9;
+  card.backgroundColor = colors.selection;
   const lesson = model.focus;
-  if (model.stateLabel) {
-    const statusColor = lesson?.state === "current" ? colors.accent : colors.secondary;
-    widgetText(widget, model.stateLabel, Font.mediumSystemFont(11), statusColor, lesson ? 1 : 2);
+  const caption = lesson ? model.focusLabel : model.group ? widgetJoin(model.title, model.dateLabel) : "";
+  if (caption) {
+    const badge = widgetHorizontal(card, 0, 12);
+    widgetText(badge, caption, Font.semiboldSystemFont(9), colors.accent);
+    badge.addSpacer(null);
   }
   if (lesson) {
-    widget.addSpacer(3);
-    const color = widgetLessonColor(lesson, colors);
-    widgetText(widget, lesson.discipline, Font.semiboldSystemFont(15), color, 2);
-    widget.addSpacer(3);
-    widgetText(widget, widgetJoin(lesson.dateLabel, widgetRange(lesson)), Font.regularMonospacedSystemFont(10), color);
-    if (lesson.room) {
-      widget.addSpacer(2);
-      widgetText(widget, `Ауд. ${lesson.room}`, Font.regularSystemFont(10), colors.secondary);
-    }
-  } else if (model.dateLabel && model.group) {
-    widget.addSpacer(3);
-    widgetText(widget, widgetJoin(model.title, model.dateLabel), Font.mediumSystemFont(10), colors.secondary);
+    widgetText(card, lesson.shortDiscipline, Font.boldSystemFont(16), colors.primary, 2);
+    const when = widgetJoin(lesson.dateLabel, widgetRange(lesson));
+    widgetText(card, when, Font.semiboldSystemFont(12), colors.accent);
+    if (lesson.room) widgetText(card, "Ауд. " + lesson.room, Font.mediumSystemFont(11), colors.secondary);
+  } else {
+    if (model.dayFinished) widgetText(card, "Пары завершены", Font.mediumSystemFont(11), colors.secondary);
+    else widgetText(card, model.stateLabel, Font.semiboldSystemFont(14), colors.primary, 2);
   }
-  widgetFooter(widget, model, colors, 0, true);
+  widgetFooter(widget, model, colors, { height: 12, compact: true });
 }
 
 function widgetMedium(widget, model, colors) {
-  widgetHeader(widget, model, colors);
-  widget.addSpacer(5);
-  let rows = model.rows;
-  if (widgetDayFinished(model)) {
-    rows = rows.slice(0, 4);
-    widgetText(widget, model.stateLabel, Font.mediumSystemFont(9), colors.secondary);
-    if (model.nextLabel) widgetText(widget, model.nextLabel, Font.mediumSystemFont(10), colors.primary);
+  const layout = MEDIUM_LAYOUT;
+  widgetTitle(widget, model.title, widgetJoin(model.group, model.dateLabel), colors, layout.header, 20);
+  widget.addSpacer(layout.headerGap);
+  if (model.mediumHint) {
+    const line = widgetHorizontal(widget, 0, layout.row);
+    widgetText(line, model.mediumHint, Font.mediumSystemFont(11), colors.accent);
   }
-  for (const lesson of rows) widgetCompactLesson(widget, lesson, colors);
-  if (!rows.length && model.stateLabel) {
-    widgetText(widget, model.stateLabel, Font.mediumSystemFont(13), colors.secondary, 2);
+  for (const lesson of model.rows) widgetAgendaRow(widget, lesson, colors, layout.row);
+  if (!model.rows.length && !model.hidden) widgetText(widget, model.stateLabel, Font.mediumSystemFont(13), colors.secondary, 2);
+  widget.addSpacer(layout.footerGap);
+  const trailing = widgetJoin(model.countLabel, model.hidden ? "Скрыто " + model.hidden : "");
+  widgetFooter(widget, model, colors, { height: layout.footer, trailing });
+}
+
+function widgetLargeSection(widget, title, date, rows, hidden, empty, colors) {
+  const layout = LARGE_LAYOUT;
+  widget.addSpacer(layout.sectionGap);
+  widgetTitle(widget, title, widgetJoin(date, hidden ? "Скрыто " + hidden : ""), colors, layout.section, 15);
+  for (const lesson of rows) {
+    if (lesson.detailed) widgetDetailedLesson(widget, lesson, colors);
+    else widgetAgendaRow(widget, lesson, colors, layout.row, true);
   }
-  if (!rows.length && model.nextLabel) {
-    widget.addSpacer(4);
-    widgetText(widget, model.nextLabel, Font.mediumSystemFont(11), colors.primary);
+  if (!rows.length && !hidden) {
+    const line = widgetHorizontal(widget, 0, layout.row);
+    widgetText(line, empty, Font.mediumSystemFont(11), colors.secondary);
   }
-  widgetFooter(widget, model, colors, model.hidden + model.rows.length - rows.length);
 }
 
 function widgetLarge(widget, model, colors) {
-  widgetHeader(widget, model, colors);
-  widget.addSpacer(6);
-  const lesson = model.focus;
-  if (lesson?.state === "current") {
-    const now = widgetJoin("Сейчас", lesson.label, lesson.discipline);
-    widgetText(widget, now, Font.semiboldSystemFont(11), colors.accent);
-  } else if (model.stateLabel && (!model.rows.length || !lesson || widgetDayFinished(model))) {
-    widgetText(widget, model.stateLabel, Font.mediumSystemFont(11), colors.secondary);
+  const layout = LARGE_LAYOUT;
+  widgetTitle(widget, model.group || "Расписание", model.dateLabel, colors, layout.header, 18);
+  if (model.statusLabel) {
+    const bar = widgetHorizontal(widget, 0, layout.status);
+    widgetText(bar, model.statusLabel, Font.mediumSystemFont(11), colors.accent);
   }
-  if (model.nextLabel) widgetText(widget, model.nextLabel, Font.mediumSystemFont(11), colors.primary);
-  if (model.rows.length) widget.addSpacer(5);
-  for (const item of model.rows) widgetDetailedLesson(widget, item, colors);
+  widgetLargeSection(widget, model.title, "", model.rows, model.hidden, model.stateLabel, colors);
   if (model.tomorrowLabel) {
-    widget.addSpacer(8);
-    const header = widgetHorizontal(widget, 5);
-    widgetText(header, model.tomorrowLabel, Font.semiboldSystemFont(13), colors.primary);
-    if (model.tomorrowHidden) {
-      header.addSpacer(null);
-      widgetText(header, `Скрыто ${model.tomorrowHidden}`, Font.mediumSystemFont(10), colors.secondary);
-    }
-    if (model.tomorrowRows.length) widget.addSpacer(3);
-    for (const item of model.tomorrowRows) widgetCompactLesson(widget, item, colors);
+    widgetLargeSection(widget, "Завтра", model.tomorrowDateLabel, model.tomorrowRows, model.tomorrowHidden, model.tomorrowMessage, colors);
   }
-  widgetFooter(widget, model, colors, model.hidden);
+  widget.addSpacer(layout.footerGap);
+  widgetFooter(widget, model, colors, { height: layout.footer });
 }
 
 function widgetAccessory(widget, model) {
   const lesson = model.focus;
   const warning = model.issueShortLabel || model.issueLabel || model.sourceShortLabel || model.sourceLabel;
   const status = warning || model.stateLabel;
-  const futureDate = lesson?.dateLabel !== model.dateLabel ? lesson?.dateLabel : "";
+  const futureDate = lesson && (lesson.dateLabel !== model.dateLabel || model.title === "Завтра") ? lesson.dateLabel : "";
   const time = lesson?.start || "";
   const font = Font.semiboldSystemFont(12);
   if (model.family === "accessoryInline") {
     const active = lesson?.state === "current";
-    const when = active && lesson.end ? `до ${lesson.end}` : time;
-    const content = lesson ? widgetJoin(warning || (active ? "Идёт" : ""), futureDate, when, lesson.discipline) : status;
+    const when = active && lesson.end ? `До ${lesson.end}` : time;
+    const content = lesson ? widgetJoin(warning, futureDate, when, lesson.shortDiscipline) : status;
     widgetText(widget, content || "Расписание", font);
     return;
   }
@@ -952,11 +1116,12 @@ function widgetAccessory(widget, model) {
     if (!warning && lesson) caption = lesson.state === "current" ? "Идёт" : futureDate || "Далее";
     if (caption) widgetText(widget, caption, Font.regularSystemFont(9)).centerAlignText();
   } else {
-    widgetText(widget, widgetJoin(model.group, status) || "Расписание", Font.mediumSystemFont(11));
+    const caption = lesson ? warning || (lesson.state === "current" ? "Сейчас" : futureDate || "Далее") : status;
+    widgetText(widget, widgetJoin(model.group, caption) || "Расписание", Font.mediumSystemFont(11));
     if (lesson) {
-      widgetText(widget, lesson.discipline, font, null, 2);
-      const room = lesson.room ? `Ауд. ${lesson.room}` : "";
-      widgetText(widget, widgetJoin(futureDate, widgetRange(lesson), room), Font.regularSystemFont(10));
+      widgetText(widget, lesson.shortDiscipline, font, null, 2);
+      const date = warning ? futureDate : "";
+      widgetText(widget, widgetJoin(date, widgetRange(lesson), lesson.room), Font.regularSystemFont(10));
     }
   }
   widget.addSpacer(null);
@@ -973,13 +1138,13 @@ function renderWidget(model, settings) {
   const colors = widgetPalette(settings.theme);
   widget.backgroundColor = colors.background;
   if (model.family === "small") {
-    widget.setPadding(11, 11, 11, 11);
+    widget.setPadding(9, 9, 9, 9);
     widgetSmall(widget, model, colors);
   } else if (model.family === "medium") {
-    widget.setPadding(10, 12, 9, 12);
+    widget.setPadding(MEDIUM_LAYOUT.padding, 12, MEDIUM_LAYOUT.padding, 12);
     widgetMedium(widget, model, colors);
   } else {
-    widget.setPadding(13, 14, 11, 14);
+    widget.setPadding(LARGE_LAYOUT.padding, 14, LARGE_LAYOUT.padding, 14);
     widgetLarge(widget, model, colors);
   }
   return widget;
@@ -994,7 +1159,7 @@ async function presentWidget(widget, family) {
 
 if (typeof module !== "undefined" && typeof Script === "undefined") {
   module.exports = { parseWidgetParameter, dateAt, shiftDate, validateDay, validateNext, validateGroups, selectLessons, lessonState,
-    buildViewModel, makeCache, loadResource, loadSchedule, demoSchedule, renderWidget, presentWidget };
+    buildViewModel, makeCache, loadResource, loadSchedule, demoSchedule, renderWidget, presentWidget, shortenDiscipline, homeWidgetHeight };
 } else {
   await runScriptable();
 }
