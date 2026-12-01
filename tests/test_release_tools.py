@@ -123,7 +123,7 @@ def test_rollback_restores_schema_only_when_needed_and_uses_exact_previous_image
     assert release.read_json(driver.state_path)["phase"] == "rolled_back"
     overrides = list(driver.release.glob("image-*.json"))
     assert any(release.read_json(path)["services"]["bot"]["image"] == "sha256:old" for path in overrides)
-    assert commands[-1][-4:] == ["--no-build", "--no-deps", "-d", "bot"]
+    assert [command for command in commands if "up" in command][-1][-4:] == ["--no-build", "--no-deps", "-d", "bot"]
 
 
 def test_rollback_refuses_restore_while_container_is_still_running(tmp_path: Path, monkeypatch) -> None:
@@ -133,6 +133,81 @@ def test_rollback_refuses_restore_while_container_is_still_running(tmp_path: Pat
     monkeypatch.setattr(driver, "one_shot", lambda *args: pytest.fail("Unexpected DB restore"))
     with pytest.raises(release.OperationError, match="while bot is running"):
         driver.rollback()
+
+
+def test_compose_reuses_matching_image_override(tmp_path, monkeypatch):
+    driver = driver_fixture(tmp_path)
+    file = driver.release / "previous-compose.yaml"
+    command = driver.compose(file, "ps", "api", image="sha256:old", service="api")
+    monkeypatch.setattr(release, "write_json", lambda *args: pytest.fail("Matching override should be reused"))
+    assert driver.compose(file, "ps", "api", image="sha256:old", service="api") == command
+
+
+@pytest.mark.parametrize("api_state", ["disabled", "ready", "unavailable"])
+def test_deploy_starts_optional_api_after_committing_healthy_bot(tmp_path, monkeypatch, api_state):
+    driver = driver_fixture(tmp_path)
+    monkeypatch.setattr(release, "extract_release", lambda path: {"revision": "f" * 40})
+    monkeypatch.setattr(driver, "container", lambda file: "old-bot")
+    monkeypatch.setattr(driver, "inspect", lambda container: {"Image": "sha256:old"})
+    monkeypatch.setattr(driver, "one_shot", lambda *args, **kwargs: {"schema": 9})
+    monkeypatch.setattr(driver, "readiness", lambda *args: {"ready": True, "schema": 9})
+    monkeypatch.setattr(driver, "rollback", lambda **kwargs: pytest.fail("API should not trigger bot rollback"))
+    events = []
+
+    def fake_run(command, **kwargs):
+        stdout = ""
+        if command[:3] == ["docker", "image", "inspect"]:
+            stdout = '[{"Id":"sha256:new"}]'
+        elif command[:2] == ["docker", "ps"]:
+            assert "label=com.docker.compose.project=schedule-bot" in command
+            assert "label=com.docker.compose.service=api" in command
+            stdout = "old-api\n"
+        elif command == ["docker", "stop", "--time", "15", "old-api"]:
+            events.append("stop-api")
+        elif "stop" in command and command[-1] == "bot":
+            events.append("stop-bot")
+        elif command[-2:] == ["config", "--services"]:
+            stdout = "bot\n" if api_state == "disabled" else "bot\napi\n"
+        elif "up" in command and command[-1] == "api":
+            events.append("start-api")
+            assert release.read_json(driver.pointer)["image"] == "sha256:new"
+            assert release.read_json(driver.state_path)["phase"] == "healthy"
+            assert command[-4:] == ["--wait", "--wait-timeout", "60", "api"]
+            override = Path(command[command.index("up") - 1])
+            assert release.read_json(override) == {"services": {"api": {"image": "sha256:new"}}}
+            if api_state == "unavailable":
+                raise release.OperationError("API failed to start")
+        return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(release, "run", fake_run)
+    assert driver.deploy()["api"] == api_state
+    assert events == ["stop-api", "stop-bot"] + ([] if api_state == "disabled" else ["start-api"])
+
+
+def test_rollback_stops_api_before_database_restore_and_reuses_previous_image(tmp_path, monkeypatch):
+    driver = driver_fixture(tmp_path)
+    events = []
+
+    def fake_run(command, **kwargs):
+        stdout = ""
+        if command[:2] == ["docker", "ps"]:
+            stdout = "new-api\n"
+        elif command == ["docker", "stop", "--time", "15", "new-api"]:
+            events.append("stop-api")
+        elif command[-2:] == ["config", "--services"]:
+            assert str(driver.release / "previous-compose.yaml") in command
+            stdout = "bot\napi\n"
+        elif "up" in command and command[-1] == "api":
+            override = Path(command[command.index("up") - 1])
+            assert release.read_json(override) == {"services": {"api": {"image": "sha256:old"}}}
+            events.append("start-api")
+        return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(release, "run", fake_run)
+    monkeypatch.setattr(driver, "one_shot", lambda *args: events.append("restore") or {"schema": 8})
+    monkeypatch.setattr(driver, "readiness", lambda *args, **kwargs: events.append("bot-ready"))
+    assert driver.rollback()["api"] == "ready"
+    assert events == ["stop-api", "restore", "bot-ready", "start-api"]
 
 
 def test_readiness_requires_healthy_worker_scheduler_and_schema(tmp_path: Path, monkeypatch) -> None:

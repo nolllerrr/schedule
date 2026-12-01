@@ -19,5 +19,38 @@ services:
       start_period: 45s
       retries: 3
 
+  api:
+    profiles: [api]
+    image: ${SCHEDULE_BOT_IMAGE:-schedule-bot:local}
+    pull_policy: never
+    command: ["python", "-m", "schedule_bot.schedule_api"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      DATABASE_PATH: ${DATABASE_PATH:-data/schedule.db}
+      TIMEZONE: ${TIMEZONE:-Europe/Moscow}
+      SCHEDULE_STALE_AFTER_MINUTES: ${SCHEDULE_STALE_AFTER_MINUTES:-120}
+      SCHEDULE_API_HOST: 0.0.0.0
+      SCHEDULE_API_PORT: "8000"
+      SCHEDULE_API_RATE_LIMIT: ${SCHEDULE_API_RATE_LIMIT:-120}
+    ports:
+      - "127.0.0.1:${SCHEDULE_API_PUBLISHED_PORT:-8000}:8000"
+    volumes:
+      # SQLite mode=ro still needs to create or update WAL/SHM bookkeeping.
+      - ./data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/readyz', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      start_period: 15s
+      retries: 3
+
 volumes:
   grok-state:

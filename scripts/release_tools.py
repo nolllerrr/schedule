@@ -206,13 +206,34 @@ class ReleaseDriver:
         self.state_path = self.release / "state.json"
         self.pointer = self.root / ".current-release.json"
 
-    def compose(self, file: Path, *arguments: str, image: str | None = None) -> list[str]:
+    def compose(self, file: Path, *arguments: str, image: str | None = None, service: str = "bot") -> list[str]:
         command = ["docker", "compose", "--project-name", self.project, "--project-directory", str(self.root), "-f", str(file)]
         if image is not None:
-            override = self.release / ("image-" + hashlib.sha256(image.encode()).hexdigest()[:12] + ".json")
-            write_json(override, {"services": {"bot": {"image": image}}})
+            override = self.release / ("image-" + service + "-" + hashlib.sha256(image.encode()).hexdigest()[:12] + ".json")
+            configuration = {"services": {service: {"image": image}}}
+            if not override.is_file() or read_json(override) != configuration:
+                write_json(override, configuration)
             command += ["-f", str(override)]
         return command + list(arguments)
+
+    def stop_api(self) -> None:
+        # A previous Compose file can lack the API or have its profile disabled.
+        containers = run([
+            "docker", "ps", "--quiet", "--filter", "label=com.docker.compose.project=" + self.project,
+            "--filter", "label=com.docker.compose.service=api",
+        ]).stdout.split()
+        if containers:
+            run(["docker", "stop", "--time", "15", *containers])
+
+    def start_api(self, file: Path, image: str) -> str:
+        try:
+            services = run(self.compose(file, "config", "--services"), timeout=30).stdout.split()
+            if "api" not in services:
+                return "disabled"
+            run(self.compose(file, "up", "--no-build", "--no-deps", "--wait", "--wait-timeout", "60", "api", image=image, service="api"), timeout=75)
+        except (OSError, OperationError):
+            return "unavailable"
+        return "ready"
 
     def container(self, file: Path) -> str:
         ids = run(self.compose(file, "ps", "--all", "--quiet", "bot")).stdout.split()
@@ -282,6 +303,7 @@ class ReleaseDriver:
         shutil.copyfile(current_compose, previous_compose)
         state = {"revision": manifest["revision"], "phase": "prepared", "old_image": old_image, "new_image": new_image, "previous": prior, "previous_compose": str(previous_compose), "compose": str(self.release / "source" / "compose.yaml")}
         write_json(self.state_path, state)
+        self.stop_api()
         try:
             run(self.compose(current_compose, "stop", "--timeout", "40", "bot"))
             snapshot = "/app/data/deployment-snapshots/" + self.release.name + ".db"
@@ -298,10 +320,11 @@ class ReleaseDriver:
             write_json(self.pointer, {"release": str(self.release), "compose": state["compose"], "image": new_image})
             state["phase"] = "healthy"
             write_json(self.state_path, state)
-            return {"deployed": state["revision"], "release": self.release.name, "ready": True, "schema": state["new_schema"]}
         except BaseException:
             self.rollback(restore_database=True)
             raise
+        api = self.start_api(Path(state["compose"]), new_image)
+        return {"deployed": state["revision"], "release": self.release.name, "ready": True, "schema": state["new_schema"], "api": api}
 
     def rollback(self, *, restore_database: bool = False) -> dict:
         state = read_json(self.state_path)
@@ -313,6 +336,7 @@ class ReleaseDriver:
         if not (owns_current or own_failed_switch):
             raise OperationError("Cannot roll back an older inactive release")
         file = Path(state["compose"])
+        self.stop_api()
         run(self.compose(file, "stop", "--timeout", "40", "bot", image=state["new_image"]))
         if any(self.inspect(c)["State"]["Running"] for c in run(self.compose(file, "ps", "--all", "--quiet", "bot", image=state["new_image"])).stdout.split()):
             raise OperationError("Refusing database restoration while bot is running")
@@ -331,7 +355,8 @@ class ReleaseDriver:
             write_json(self.pointer, state["previous"])
         else:
             self.pointer.unlink(missing_ok=True)
-        return {"rollback": "completed", "release": self.release.name}
+        api = self.start_api(previous, state["old_image"])
+        return {"rollback": "completed", "release": self.release.name, "api": api}
 
 
 def configured_database() -> Path:
@@ -396,7 +421,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.command == "plan":
-            result = {"revision": resolve_revision(args.repo, args.revision), "network": False, "stages": ["clean committed archive", "verify manifest", "build image", "stop existing bot", "verified backup", "offline migration rehearsal", "start exact image", "heartbeat readiness", "restore old image and database on failure"]}
+            result = {"revision": resolve_revision(args.repo, args.revision), "network": False, "stages": ["clean committed archive", "verify manifest", "build image", "stop existing API and bot", "verified backup", "offline migration rehearsal", "start exact bot image", "heartbeat readiness", "restore old image and database on bot failure", "start and check configured API"]}
         elif args.command == "package":
             result = package(args.repo, args.revision, args.output)
         elif args.command == "deploy":
