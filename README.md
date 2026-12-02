@@ -22,6 +22,8 @@
 
 [Подробная инструкция](docs/usage.md)
 
+[Виджеты расписания для iPhone](integrations/ios-scriptable/README.md)
+
 ## Запуск своего экземпляра
 
 Нужны Docker и Docker Compose. В каталоге проекта:

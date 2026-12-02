@@ -1,0 +1,101 @@
+{
+  "groups": {
+    "groups": [{ "id": "ДЕМО-21", "name": "ДЕМО-21" }, { "id": "ДЕМО-22", "name": "ДЕМО-22" }],
+    "timezone": "Europe/Moscow",
+    "freshness": { "status": "fresh", "source_status": "available", "last_updated_at": "2026-12-07T05:30:00Z" }
+  },
+  "denseMonday": {
+    "group": { "id": "ДЕМО-21", "name": "ДЕМО-21" },
+    "date": "2026-12-07",
+    "timezone": "Europe/Moscow",
+    "status": "available",
+    "lessons": [
+      {
+        "date": "2026-12-07", "number": null, "position": 1, "label": "Классный час",
+        "discipline": "Разговоры о важном", "start_at": "2026-12-07T08:15:00+03:00", "end_at": "2026-12-07T08:35:00+03:00",
+        "teacher": "Орлова А. И.", "room": "115", "replacement": null,
+        "segments": [{ "discipline": "Разговоры о важном", "teacher": "Орлова А. И.", "room": "115", "subgroup": null }]
+      },
+      {
+        "date": "2026-12-07", "number": 1, "position": 2, "label": "1 пара",
+        "discipline": "История архитектуры", "start_at": "2026-12-07T08:40:00+03:00", "end_at": "2026-12-07T10:10:00+03:00",
+        "teacher": "Лебедева В. А.", "room": "204", "replacement": null,
+        "segments": [{ "discipline": "История архитектуры", "teacher": "Лебедева В. А.", "room": "204", "subgroup": null }]
+      },
+      {
+        "date": "2026-12-07", "number": 2, "position": 3, "label": "2 пара",
+        "discipline": "Архитектурное проектирование многофункциональных общественных зданий с учётом требований доступной среды / Информационное моделирование",
+        "start_at": "2026-12-07T10:20:00+03:00", "end_at": "2026-12-07T11:50:00+03:00",
+        "teacher": "Смирнова Н. П. / Волков Д. М.", "room": "205 / 206", "replacement": null,
+        "segments": [
+          { "discipline": "Архитектурное проектирование многофункциональных общественных зданий с учётом требований доступной среды", "teacher": "Смирнова Н. П.", "room": "205", "subgroup": "1" },
+          { "discipline": "Информационное моделирование", "teacher": "Волков Д. М.", "room": "206", "subgroup": "2" }
+        ]
+      },
+      {
+        "date": "2026-12-07", "number": 3, "position": 4, "label": "3 пара",
+        "discipline": "Техническая механика", "start_at": "2026-12-07T12:10:00+03:00", "end_at": "2026-12-07T13:40:00+03:00",
+        "teacher": "Лебедева В. А.", "room": "309", "replacement": null,
+        "segments": [{ "discipline": "Техническая механика", "teacher": "Лебедева В. А.", "room": "309", "subgroup": null }]
+      },
+      {
+        "date": "2026-12-07", "number": 4, "position": 5, "label": "4 пара",
+        "discipline": "Инженерная графика", "start_at": "2026-12-07T14:00:00+03:00", "end_at": "2026-12-07T15:30:00+03:00",
+        "teacher": "Смирнова Н. П.", "room": "215", "replacement": null,
+        "segments": [{ "discipline": "Инженерная графика", "teacher": "Смирнова Н. П.", "room": "215", "subgroup": null }]
+      },
+      {
+        "date": "2026-12-07", "number": 5, "position": 6, "label": "5 пара",
+        "discipline": "Материаловедение", "start_at": "2026-12-07T15:45:00+03:00", "end_at": "2026-12-07T17:15:00+03:00",
+        "teacher": "Волков Д. М.", "room": "214", "replacement": null,
+        "segments": [{ "discipline": "Материаловедение", "teacher": "Волков Д. М.", "room": "214", "subgroup": null }]
+      },
+      {
+        "date": "2026-12-07", "number": 6, "position": 7, "label": "6 пара",
+        "discipline": "Основы геодезии", "start_at": "2026-12-07T17:25:00+03:00", "end_at": "2026-12-07T18:55:00+03:00",
+        "teacher": "Орлова А. И.", "room": "118", "replacement": null,
+        "segments": [{ "discipline": "Основы геодезии", "teacher": "Орлова А. И.", "room": "118", "subgroup": null }]
+      }
+    ],
+    "freshness": { "status": "fresh", "source_status": "available", "last_updated_at": "2026-12-07T05:30:00Z" }
+  },
+  "sunday": {
+    "group": { "id": "ДЕМО-21", "name": "ДЕМО-21" },
+    "date": "2026-12-06",
+    "timezone": "Europe/Moscow",
+    "status": "no_lessons",
+    "lessons": [],
+    "freshness": { "status": "fresh", "source_status": "available", "last_updated_at": "2026-12-06T05:30:00Z" }
+  },
+  "emptyTuesday": {
+    "group": { "id": "ДЕМО-21", "name": "ДЕМО-21" },
+    "date": "2026-12-08",
+    "timezone": "Europe/Moscow",
+    "status": "no_lessons",
+    "lessons": [],
+    "freshness": { "status": "fresh", "source_status": "available", "last_updated_at": "2026-12-07T05:30:00Z" }
+  },
+  "unpublishedTuesday": {
+    "group": { "id": "ДЕМО-22", "name": "ДЕМО-22" },
+    "date": "2026-12-08",
+    "timezone": "Europe/Moscow",
+    "status": "not_published",
+    "lessons": [],
+    "freshness": { "status": "stale", "source_status": "unavailable", "last_updated_at": "2026-12-07T05:30:00Z" }
+  },
+  "wednesdayNext": {
+    "group": { "id": "ДЕМО-21", "name": "ДЕМО-21" },
+    "date": "2026-12-07",
+    "timezone": "Europe/Moscow",
+    "status": "available",
+    "current": null,
+    "next": {
+      "date": "2026-12-09", "number": 1, "position": 1, "label": "1 пара",
+      "discipline": "Строительные конструкции", "start_at": "2026-12-09T08:40:00+03:00", "end_at": "2026-12-09T10:10:00+03:00",
+      "teacher": "Смирнова Н. П.", "room": "205", "replacement": null,
+      "segments": [{ "discipline": "Строительные конструкции", "teacher": "Смирнова Н. П.", "room": "205", "subgroup": null }]
+    },
+    "searched_through": "2027-02-05",
+    "freshness": { "status": "fresh", "source_status": "available", "last_updated_at": "2026-12-07T05:30:00Z" }
+  }
+}
