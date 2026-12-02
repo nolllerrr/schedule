@@ -1080,8 +1080,17 @@ for (const inCloud of [false, true]) {
     if (cloudFiles) cloudFiles.documentsDirectory = () => "/icloud";
     destination.createDirectory(directory);
     const filename = `${directory}/Расписание.js`;
+    const backup = `${directory}/Расписание (резервная копия).js`;
     const original = `// Scriptable editor metadata\r\n${widgetSource}`;
     destination.writeString(filename, original);
+    if (inCloud) destination.writeString(backup, "// Previous backup");
+    const move = destination.move.bind(destination);
+    destination.move = (source, target) => {
+      if ((target === filename || target === backup) && destination.fileExists(target)) {
+        throw new Error("Could not move over the existing script");
+      }
+      move(source, target);
+    };
     const settings = files.readString("/documents/schedule-ios-widget/settings-v1.json");
 
     const state = await runNative({ files, cloudFiles, filename, selections: [2, 0, 0], request: async (url, headers) => {
@@ -1101,7 +1110,7 @@ for (const inCloud of [false, true]) {
     assert.match(state.alerts[1].message, /Проверка обновления/u);
     assert.equal(state.alerts[2].title, "Скрипт обновлён");
     assert.equal(destination.readString(filename), fixture.code);
-    assert.equal(destination.readString(`${directory}/Расписание (резервная копия).js`), original);
+    assert.equal(destination.readString(backup), original);
     assert.equal(files.readString("/documents/schedule-ios-widget/settings-v1.json"), settings);
     assert.ok([...destination.files.keys()].every(name => !name.endsWith(".tmp")));
 
@@ -1135,18 +1144,23 @@ test("ignores unrelated and prerelease tags when no widget update is available",
 
 test("changed or mislabeled assets, foreign redirects and interrupted replacements keep the old script usable", async () => {
   const fixture = updateFixture();
-  for (const problem of ["digest", "version", "redirect", "file move"]) {
+  for (const problem of ["digest", "version", "redirect", "backup write", "interrupted write", "truncated write"]) {
     const files = configuredFiles();
     const filename = "/documents/Расписание.js";
+    const backup = "/documents/Расписание (резервная копия).js";
     files.writeString(filename, widgetSource);
-    if (problem === "file move") {
-      const move = files.move.bind(files);
-      files.move = (source, destination) => {
-        if (destination !== filename) return move(source, destination);
-        files.remove(destination);
-        throw new Error("Move was interrupted");
-      };
-    }
+    const writeString = files.writeString.bind(files);
+    files.writeString = (file, contents) => {
+      if (file === backup && problem === "backup write") throw new Error("Backup could not be written");
+      if (file === filename && contents === fixture.code) {
+        if (problem === "interrupted write") {
+          files.remove(file);
+          throw new Error("Write was interrupted");
+        }
+        if (problem === "truncated write") return writeString(file, contents.slice(0, 100));
+      }
+      writeString(file, contents);
+    };
     const release = problem === "version" ? { ...fixture.release, assets: [{ ...fixture.release.assets[0],
       size: Buffer.byteLength(widgetSource), digest: `sha256:${createHash("sha256").update(widgetSource).digest("hex")}` }] } : fixture.release;
     const state = await runNative({ files, filename, selections: [2, 0, 0], request: async (url) => {
@@ -1155,9 +1169,13 @@ test("changed or mislabeled assets, foreign redirects and interrupted replacemen
       if (problem === "digest") return response(200, `!${fixture.code.slice(1)}`);
       return response(200, problem === "version" ? widgetSource : fixture.code);
     } });
-    assert.equal(state.alerts[2].title, "Не удалось обновить скрипт");
-    assert.equal(files.readString(filename), widgetSource);
-    assert.equal(files.fileExists("/documents/Расписание (резервная копия).js"), problem === "file move");
+    assert.equal(state.alerts[2].title, "Не удалось обновить скрипт", problem);
+    assert.equal(files.readString(filename), widgetSource, problem);
+    if (problem === "interrupted write" || problem === "truncated write") {
+      assert.equal(files.readString(backup), widgetSource);
+    } else {
+      assert.ok(!files.fileExists(backup), problem);
+    }
     assert.ok([...files.files.keys()].every(name => !name.endsWith(".tmp")));
   }
 });
