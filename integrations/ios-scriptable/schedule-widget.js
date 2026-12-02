@@ -1,7 +1,7 @@
 // Variables used by Scriptable.
 // icon-color: blue; icon-glyph: calendar;
 
-const SCRIPT_VERSION = "1.0.2";
+const SCRIPT_VERSION = "1.0.3";
 const SCHEDULE_CHECK_ACTION = "check-schedule";
 const UPDATE_REPO = "nolllerrr/schedule";
 const UPDATE_ASSET = "schedule-widget.js";
