@@ -1,7 +1,7 @@
 // Variables used by Scriptable.
 // icon-color: blue; icon-glyph: calendar;
 
-const SCRIPT_VERSION = "1.0.1";
+const SCRIPT_VERSION = "1.0.2";
 const SCHEDULE_CHECK_ACTION = "check-schedule";
 const UPDATE_REPO = "nolllerrr/schedule";
 const UPDATE_ASSET = "schedule-widget.js";
@@ -848,8 +848,8 @@ async function githubUpdateRequest(url, asset = false) {
   return result;
 }
 
-function installedVersion(data) {
-  const header = data?.toRawString("UTF-8")?.slice(0, 1024);
+function installedVersion(source) {
+  const header = source?.slice(0, 1024);
   // Scriptable may prepend its own icon and editor metadata when saving a file.
   return /^const SCRIPT_VERSION = "([\d.]+)";\r?$/m.exec(header || "")?.[1];
 }
@@ -868,31 +868,36 @@ function scriptStorage(local, path) {
   return null;
 }
 
-function putUpdateFile(files, path, data) {
-  const temporary = `${path}.${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`;
+function readUpdateScript(files, path) {
   try {
-    files.write(temporary, data);
-    files.move(temporary, path);
-  } finally {
-    if (files.fileExists(temporary)) files.remove(temporary);
+    return files.readString(path);
+  } catch {
+    return null;
+  }
+}
+
+function writeUpdateScript(files, path, source) {
+  try {
+    files.writeString(path, source);
+    return readUpdateScript(files, path) === source;
+  } catch {
+    return false;
   }
 }
 
 function installWidgetUpdate(files, path, data, update) {
   const bytes = data?.getBytes();
-  if (bytes?.length !== update.size || sha256(bytes) !== update.hash || installedVersion(data) !== update.version) {
+  const source = data?.toRawString("UTF-8");
+  if (bytes?.length !== update.size || sha256(bytes) !== update.hash || installedVersion(source) !== update.version) {
     throw new Error("Файл выпуска не прошёл проверку размера, контрольной суммы или версии.");
   }
-  const original = files.read(path);
+  const original = readUpdateScript(files, path);
   if (installedVersion(original) !== SCRIPT_VERSION) throw new Error("Файл скрипта изменился. Запустите его ещё раз.");
   const backup = `${path.slice(0, -3)}${BACKUP_SUFFIX}`;
-  putUpdateFile(files, backup, original);
-  try {
-    putUpdateFile(files, path, data);
-  } catch {
-    if (!files.fileExists(path)) files.copy(backup, path);
-    throw new Error("Не удалось заменить файл. Предыдущий код сохранён в резервной копии.");
-  }
+  if (!writeUpdateScript(files, backup, original)) throw new Error("Не удалось сохранить резервную копию.");
+  if (writeUpdateScript(files, path, source)) return;
+  if (readUpdateScript(files, path) !== original) writeUpdateScript(files, path, original);
+  throw new Error("Не удалось заменить файл. Предыдущий код сохранён в резервной копии.");
 }
 
 async function checkWidgetUpdate(local, path) {
