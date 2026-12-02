@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
 const { readFile } = require("node:fs/promises");
 const path = require("node:path").posix;
 const test = require("node:test");
@@ -15,6 +16,7 @@ let {
   makeCache,
   parseWidgetParameter,
   selectLessons,
+  sha256,
   shortenDiscipline,
   shiftDate,
   validateDay,
@@ -38,6 +40,7 @@ test.before(async () => {
     makeCache,
     parseWidgetParameter,
     selectLessons,
+    sha256,
     shortenDiscipline,
     shiftDate,
     validateDay,
@@ -54,6 +57,12 @@ const TIME = Date.parse("2026-12-07T07:30:00Z");
 const HOUR = 60 * 60 * 1000;
 const MINUTE = 60 * 1000;
 const SETTINGS = { apiBase: API, group: GROUP, timezone: ZONE, mode: "auto", subgroup: "" };
+
+class MemoryData {
+  constructor(contents) { this.bytes = Buffer.from(contents); }
+  getBytes() { return Array.from(this.bytes); }
+  toRawString() { return this.bytes.toString("utf8"); }
+}
 
 class MemoryFileManager {
   constructor() {
@@ -94,6 +103,13 @@ class MemoryFileManager {
     this.files.set(file, { contents, updatedAt: new Date(this.clock) });
   }
 
+  read(file) { return new MemoryData(this.readString(file)); }
+  write(file, data) { this.writeString(file, data.toRawString()); }
+  copy(source, destination) {
+    assert.ok(!this.fileExists(destination), `Destination already exists ${destination}`);
+    this.writeString(destination, this.readString(source));
+  }
+
   fileSize(file) {
     return Buffer.byteLength(this.readString(file)) / 1024;
   }
@@ -129,6 +145,16 @@ function dayWithLessons(date, lessons) {
       start_at: lesson.start_at && `${date}${lesson.start_at.slice(10)}`,
       end_at: lesson.end_at && `${date}${lesson.end_at.slice(10)}`,
     })),
+  };
+}
+
+function tomorrowPublication(now) {
+  const published = dayWithLessons(fixture.emptyTuesday.date, fixture.denseMonday.lessons.slice(1, 4));
+  published.freshness = { ...published.freshness, last_updated_at: new Date(now - 2 * MINUTE).toISOString() };
+  return {
+    published,
+    forecast: { ...fixture.wednesdayNext, next: published.lessons[0], freshness: published.freshness },
+    unpublished: { ...fixture.emptyTuesday, status: "not_published" },
   };
 }
 
@@ -422,6 +448,87 @@ test("Medium auto fetches tomorrow's full schedule only once today's lessons end
   assert.equal(widgetModel("medium", { ...ended, now }).title, "Завтра");
 });
 
+for (const family of ["large", "medium"]) {
+  test(`${family} revalidates a reused negative tomorrow response once when a newer forecast finds a pair`, async () => {
+    const now = Date.parse("2026-12-07T17:00:00Z");
+    const { published, forecast, unpublished } = tomorrowPublication(now);
+    const cache = makeCache(new MemoryFileManager(), "/cache");
+    const tomorrowUrl = `${API}/api/v1/schedule?group=${encodeURIComponent(GROUP)}&date=${published.date}`;
+    const tomorrowKey = [tomorrowUrl, GROUP, "", published.date];
+    cache.set(tomorrowKey, cached(unpublished, now - 5 * MINUTE, { etag: '"unpublished"' }), now);
+
+    const calls = [];
+    const request = async (address, headers) => {
+      const url = new URL(address);
+      const date = url.searchParams.get("date");
+      calls.push({ path: url.pathname, date, etag: headers["If-None-Match"] });
+      if (url.pathname.endsWith("/next")) return response(200, forecast);
+      if (date === DATE) return response(200, fixture.denseMonday);
+      return response(200, published, { ETag: '"published"' });
+    };
+
+    const result = await loadSchedule({ family, settings: SETTINGS, cache, request, now });
+    assert.deepEqual(calls, [
+      { path: "/api/v1/schedule", date: DATE, etag: undefined },
+      { path: "/api/v1/schedule/next", date: null, etag: undefined },
+      { path: "/api/v1/schedule", date: published.date, etag: '"unpublished"' },
+    ]);
+    assert.deepEqual(result.tomorrow.data, published);
+    assert.equal(cache.get(tomorrowKey, data => validateDay(data, GROUP, published.date), now).etag, '"published"');
+    const model = widgetModel(family, { ...result, now });
+    const rows = family === "large" ? model.tomorrowRows : model.rows;
+    if (family === "medium") assert.equal(model.title, "Завтра");
+    assert.deepEqual(rows.map(row => row.discipline), published.lessons.map(lesson => lesson.discipline));
+  });
+}
+
+test("a cached forecast does not keep forcing tomorrow revalidation after a 304", async () => {
+  const now = Date.parse("2026-12-07T17:00:00Z");
+  const { published, forecast, unpublished } = tomorrowPublication(now);
+  const cache = makeCache(new MemoryFileManager(), "/cache");
+  const prefix = `${API}/api/v1/schedule`;
+  const tomorrowUrl = `${prefix}?group=${encodeURIComponent(GROUP)}&date=${published.date}`;
+  cache.set([tomorrowUrl, GROUP, "", published.date], cached(unpublished, now - MINUTE), now);
+  const calls = [];
+  const request = async (address) => {
+    calls.push(address);
+    if (address === tomorrowUrl) return response(304);
+    if (new URL(address).pathname.endsWith("/next")) return response(200, forecast);
+    return response(200, fixture.denseMonday);
+  };
+
+  const first = await loadSchedule({ family: "large", settings: SETTINGS, cache, request, now });
+  assert.equal(first.tomorrow.checkedAt, now);
+  assert.equal(calls.filter(address => address === tomorrowUrl).length, 1);
+  const reopened = await loadSchedule({ family: "large", settings: SETTINGS, cache, request, now: now + MINUTE });
+  assert.equal(calls.filter(address => address === tomorrowUrl).length, 1);
+  assert.equal(widgetModel("large", { ...reopened, now: now + MINUTE }).tomorrowMessage, "Полный список недоступен");
+});
+
+test("an outage leaves tomorrow and the forecast cache-only even when they disagree", async () => {
+  const now = Date.parse("2026-12-07T17:00:00Z");
+  const { published, forecast, unpublished } = tomorrowPublication(now);
+  const cache = makeCache(new MemoryFileManager(), "/cache");
+  const prefix = `${API}/api/v1/schedule`;
+  const groupQuery = `group=${encodeURIComponent(GROUP)}`;
+  cache.set([`${prefix}?${groupQuery}&date=${published.date}`, GROUP, "", published.date], cached(unpublished, now - 5 * MINUTE), now);
+  cache.set([`${prefix}/next?${groupQuery}`, GROUP, "", DATE], cached(forecast, now - MINUTE), now);
+  const calls = [];
+  const request = async (address) => {
+    calls.push(new URL(address));
+    throw Object.assign(new Error("Network connection failed (-1009)"), { code: -1009 });
+  };
+
+  const result = await loadSchedule({ family: "large", settings: SETTINGS, cache, request, now });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].pathname, "/api/v1/schedule");
+  assert.equal(calls[0].searchParams.get("date"), DATE);
+  assert.equal(result.today.issue, "offline");
+  assert.equal(result.tomorrow.data.status, "not_published");
+  assert.deepEqual(result.next.data.next, forecast.next);
+  assert.equal(widgetModel("large", { ...result, now }).tomorrowMessage, "Полный список недоступен");
+});
+
 test("shows a known dated lesson from an earlier forecast when the daily request fails offline", async () => {
   const cache = makeCache(new MemoryFileManager(), "/cache");
   const url = `${API}/api/v1/schedule/next?group=${encodeURIComponent(GROUP)}`;
@@ -610,6 +717,66 @@ test("prepares Large with teacher details, current and next pair, and an empty t
   assert.match(unpublished.tomorrowLabel, /завтра.*не опубликовано/i);
 });
 
+test("a newer cached forecast can identify tomorrow's next pair without inventing a full schedule", () => {
+  const now = Date.parse("2026-12-07T17:00:00Z");
+  const { forecast, unpublished } = tomorrowPublication(now);
+  const model = widgetModel("large", {
+    today: cached(null, 0, { issue: "offline" }),
+    tomorrow: cached(unpublished, now - MINUTE),
+    next: cached(forecast, now - 2 * MINUTE),
+    now,
+  });
+
+  assert.equal(model.tomorrowMessage, "Полный список недоступен");
+  assert.equal(model.tomorrowRows.length, 0);
+  assert.match(model.nextLabel, /08\.12.*08:40/);
+  assert.ok(model.nextLabel.includes(forecast.next.discipline));
+  assert.equal(model.issueShortLabel, "Нет сети");
+});
+
+test("a newer verified empty schedule suppresses an obsolete forecast for the same date", () => {
+  const now = Date.parse("2026-12-07T17:00:00Z");
+  const { forecast, unpublished } = tomorrowPublication(now);
+  const next = cached(forecast, now - MINUTE);
+  const later = { ...forecast.freshness, last_updated_at: new Date(now - MINUTE).toISOString() };
+  for (const [freshness, checkedAt] of [[later, now - 3 * MINUTE], [forecast.freshness, now]]) {
+    const model = widgetModel("large", { today: cached(fixture.denseMonday, now),
+      tomorrow: cached({ ...unpublished, freshness }, checkedAt), next, now });
+    assert.equal(model.tomorrowMessage, "Не опубликовано");
+    assert.equal(model.tomorrowRows.length, 0);
+    assert.equal(model.nextLabel, "");
+  }
+});
+
+test("a newer full tomorrow schedule takes priority over an obsolete forecast for the same date", () => {
+  const now = Date.parse("2026-12-07T17:00:00Z");
+  const { published, forecast } = tomorrowPublication(now);
+  const later = { ...published, lessons: published.lessons.slice(1),
+    freshness: { ...published.freshness, last_updated_at: new Date(now - MINUTE).toISOString() } };
+  const model = widgetModel("large", { today: cached(fixture.denseMonday, now),
+    tomorrow: cached(later, now - 3 * MINUTE), next: cached(forecast, now - MINUTE), now });
+  assert.equal(model.tomorrowRows.length, later.lessons.length);
+  assert.ok(model.nextLabel.includes(later.lessons[0].discipline));
+  assert.ok(!model.nextLabel.includes(forecast.next.discipline));
+});
+
+test("a stale negative entry after an update failure does not announce tomorrow as unpublished", () => {
+  const now = Date.parse("2026-12-07T17:00:00Z");
+  const { unpublished } = tomorrowPublication(now);
+  const directFailure = {
+    today: cached(fixture.denseMonday, now), tomorrow: cached(unpublished, now - HOUR, { issue: "api" }),
+  };
+  const cacheOnly = {
+    today: cached(null, 0, { issue: "offline" }), tomorrow: cached(unpublished, now - HOUR),
+  };
+  for (const records of [directFailure, cacheOnly]) {
+    const model = widgetModel("large", { ...records, now });
+    assert.equal(model.tomorrowMessage, "Не удалось проверить");
+    assert.equal(model.tomorrowRows.length, 0);
+    assert.equal(model.nextLabel, "");
+  }
+});
+
 test("Large includes both complete days when the total fits", () => {
   const today = cached(dayWithLessons(DATE, fixture.denseMonday.lessons.slice(0, 6)));
   const tomorrow = cached(dayWithLessons(fixture.emptyTuesday.date, fixture.denseMonday.lessons.slice(0, 4)));
@@ -782,6 +949,7 @@ class NativeStack {
   layoutHorizontally() {}
   layoutVertically() {}
   setPadding(...padding) { this.padding = padding; }
+  setAction(title, { id }) { this.action = { title, id }; }
 }
 
 function flatten(stack) {
@@ -791,16 +959,17 @@ function flatten(stack) {
 function configuredFiles(settings = SETTINGS) {
   const files = new MemoryFileManager();
   const directory = "/documents/schedule-ios-widget";
+  files.createDirectory("/documents");
   files.createDirectory(directory);
-  files.writeString(`${directory}/settings-v1.json`, JSON.stringify({ ...settings, telegramUrl: "" }));
+  files.writeString(`${directory}/settings-v1.json`, JSON.stringify({ telegramUrl: "", ...settings }));
   return files;
 }
 
 async function runNative({
-  selections = [], textInputs = [], runsInWidget = false, widgetFamily = "small", widgetParameter, request,
-  files = new MemoryFileManager(), now = TIME,
+  selections = [], textInputs = [], runsInWidget = false, widgetFamily = "small", widgetParameter, widgetAction, request,
+  files = new MemoryFileManager(), cloudFiles, filename, now = TIME, source = widgetSource,
 } = {}) {
-  const state = { requests: 0, completed: 0 };
+  const state = { requests: 0, completed: 0, alerts: [] };
   files.documentsDirectory = () => "/documents";
   class ListWidget extends NativeStack {}
   for (const method of PREVIEW_METHODS) {
@@ -813,20 +982,22 @@ async function runNative({
   }
   const methods = ["boldSystemFont", "semiboldSystemFont", "mediumSystemFont", "regularMonospacedSystemFont", "regularSystemFont"];
   const Font = Object.fromEntries(methods.map(method => [method, size => ({ method, size })]));
-  await vm.runInNewContext(`(async () => { ${widgetSource}\n })()`, {
+  await vm.runInNewContext(`(async () => { ${source}\n })()`, {
     Alert: class {
       fields = [];
-      addAction() {}
+      actions = [];
+      addAction(action) { this.actions.push(action); }
       addCancelAction() {}
       addTextField(placeholder, value) { this.fields.push(textInputs.shift() ?? value); }
       textFieldValue(index) { return this.fields[index]; }
       async presentAlert() {
         assert.ok(selections.length, "Unexpected alert");
+        state.alerts.push({ title: this.title, message: this.message, actions: this.actions });
         return selections.shift();
       }
     },
     Date: class extends Date { static now() { return now; } },
-    FileManager: { local: () => files },
+    FileManager: { local: () => files, iCloud: () => cloudFiles || assert.fail("iCloud is unavailable") },
     ListWidget, Color: NativeColor, Font, Size,
     Request: class {
       constructor(address) {
@@ -836,9 +1007,12 @@ async function runNative({
       async loadString() {
         assert.ok(request, "Unexpected HTTP request");
         const result = await request(new URL(this.address), this.headers);
-        this.response = { statusCode: result.status, headers: result.headers };
+        const destination = result.redirect && this.onRedirect?.({ url: result.redirect });
+        this.response = { statusCode: result.redirect && !destination ? 302 : result.status, headers: result.headers,
+          url: destination?.url || this.address };
         return result.body;
       }
+      async load() { return new MemoryData(await this.loadString()); }
     },
     SFSymbol: { named: (name) => ({ image: name }) },
     Script: {
@@ -852,23 +1026,139 @@ async function runNative({
     },
     UITableRow: class { addText() {} },
     URLScheme: { forRunningScript: () => "scriptable:///run" },
-    args: { widgetParameter },
+    args: { widgetParameter, widgetAction },
     config: { runsInWidget, widgetFamily },
+    module: { filename },
   });
   return state;
 }
 
 // The iPhone checklist covers native layout and text measurement.
-test("Scriptable's offline demo dispatches each native preview without HTTP", async () => {
+test("Check Schedule dispatches all six previews from the real offline cache", async () => {
   for (const [familyIndex, method] of PREVIEW_METHODS.entries()) {
-    const state = await runNative({ selections: [2, 3, familyIndex, 0] });
+    const files = configuredFiles({ ...SETTINGS, mode: "today" });
+    const cache = makeCache(files, "/documents/schedule-ios-widget/cache-v1");
+    const url = `${API}/api/v1/schedule?group=${encodeURIComponent(GROUP)}&date=${DATE}`;
+    cache.set([url, GROUP, "", DATE], cached(fixture.denseMonday, TIME - HOUR, { issue: "offline", retryAt: TIME + MINUTE }), TIME);
+    const state = await runNative({ files, selections: [1, familyIndex] });
     assert.equal(state.completed, 1);
     assert.equal(state.requests, 0);
+    assert.deepEqual(state.alerts[0].actions, ["Настроить", "Проверить расписание", "Проверить обновление"]);
     assert.equal(state.preview.method, method);
     assert.ok(Number.isFinite(+state.preview.widget.refreshAfterDate));
     const elements = flatten(state.preview.widget).filter(element => element.text);
     assert.ok(elements.some(element => /нет (сети|интернета)/i.test(element.text)));
     assert.ok(elements.every(element => element.lineLimit >= 1 && element.lineLimit <= 2));
+  }
+});
+
+function updateFixture() {
+  const currentVersion = /^const SCRIPT_VERSION = "([\d.]+)";/m.exec(widgetSource)[1];
+  const [major, minor, patch] = currentVersion.split(".").map(Number);
+  const version = `${major}.${minor}.${patch + 1}`;
+  const tag = `scriptable-v${version}`;
+  const url = `https://github.com/nolllerrr/schedule/releases/download/${tag}/schedule-widget.js`;
+  const code = widgetSource.replace(`const SCRIPT_VERSION = "${currentVersion}";`, `const SCRIPT_VERSION = "${version}";`);
+  const asset = { name: "schedule-widget.js", state: "uploaded", browser_download_url: url,
+    size: Buffer.byteLength(code), digest: `sha256:${createHash("sha256").update(code).digest("hex")}` };
+  return { version, url, code, release: { tag_name: tag, body: "Проверка обновления", draft: false, prerelease: false, assets: [asset] } };
+}
+
+test("Scriptable SHA-256 agrees with Node for binary and Unicode assets", () => {
+  for (const bytes of [Buffer.alloc(0), Buffer.from("abc"), Buffer.from("Расписание\r\n".repeat(80)), Buffer.from(widgetSource)]) {
+    assert.equal(sha256(bytes), createHash("sha256").update(bytes).digest("hex"));
+  }
+});
+
+for (const inCloud of [false, true]) {
+  test(`a confirmed update replaces the ${inCloud ? "iCloud" : "local"} script in place and keeps a backup`, async () => {
+    const fixture = updateFixture();
+    const files = configuredFiles();
+    const cloudFiles = inCloud ? new MemoryFileManager() : undefined;
+    const destination = cloudFiles || files;
+    const directory = inCloud ? "/icloud/Учёба" : "/documents/Учёба";
+    if (cloudFiles) cloudFiles.documentsDirectory = () => "/icloud";
+    destination.createDirectory(directory);
+    const filename = `${directory}/Расписание.js`;
+    const original = `// Scriptable editor metadata\r\n${widgetSource}`;
+    destination.writeString(filename, original);
+    const settings = files.readString("/documents/schedule-ios-widget/settings-v1.json");
+
+    const state = await runNative({ files, cloudFiles, filename, selections: [2, 0, 0], request: async (url, headers) => {
+      if (url.hostname === "api.github.com") {
+        assert.equal(url.pathname, "/repos/nolllerrr/schedule/releases");
+        assert.equal(headers.Accept, "application/vnd.github+json");
+        return response(200, [{ ...fixture.release, tag_name: "v999.0.0" }, fixture.release]);
+      }
+      assert.equal(url.href, fixture.url);
+      assert.equal(headers.Accept, "application/octet-stream");
+      return { ...response(200, fixture.code), redirect: "https://release-assets.githubusercontent.com/new-widget" };
+    } });
+
+    assert.equal(state.completed, 1);
+    assert.equal(state.requests, 2);
+    assert.equal(state.alerts[1].title, `Доступна версия ${fixture.version}`);
+    assert.match(state.alerts[1].message, /Проверка обновления/u);
+    assert.equal(state.alerts[2].title, "Скрипт обновлён");
+    assert.equal(destination.readString(filename), fixture.code);
+    assert.equal(destination.readString(`${directory}/Расписание (резервная копия).js`), original);
+    assert.equal(files.readString("/documents/schedule-ios-widget/settings-v1.json"), settings);
+    assert.ok([...destination.files.keys()].every(name => !name.endsWith(".tmp")));
+
+    const reopened = await runNative({ files, cloudFiles, filename, source: destination.readString(filename), selections: [2, 0],
+      request: async () => response(200, [fixture.release]) });
+    assert.equal(reopened.requests, 1);
+    assert.equal(reopened.alerts[0].title, `Расписание · ${fixture.version}`);
+    assert.equal(reopened.alerts[1].title, "Обновлений нет");
+  });
+}
+
+test("cancelling the install leaves the script untouched and never downloads the asset", async () => {
+  const fixture = updateFixture();
+  const files = configuredFiles();
+  const filename = "/documents/Расписание.js";
+  files.writeString(filename, widgetSource);
+  const state = await runNative({ files, filename, selections: [2, -1], request: async () => response(200, [fixture.release]) });
+  assert.equal(state.requests, 1);
+  assert.equal(state.completed, 1);
+  assert.equal(files.readString(filename), widgetSource);
+  assert.ok(!files.fileExists("/documents/Расписание (резервная копия).js"));
+});
+
+test("ignores unrelated and prerelease tags when no widget update is available", async () => {
+  const fixture = updateFixture();
+  const releaseList = [{ ...fixture.release, tag_name: "v999.0.0" }, { ...fixture.release, prerelease: true }, { ...fixture.release, draft: true }];
+  const state = await runNative({ selections: [2, 0], request: async () => response(200, releaseList) });
+  assert.equal(state.requests, 1);
+  assert.equal(state.alerts[1].title, "Обновлений нет");
+});
+
+test("changed or mislabeled assets, foreign redirects and interrupted replacements keep the old script usable", async () => {
+  const fixture = updateFixture();
+  for (const problem of ["digest", "version", "redirect", "file move"]) {
+    const files = configuredFiles();
+    const filename = "/documents/Расписание.js";
+    files.writeString(filename, widgetSource);
+    if (problem === "file move") {
+      const move = files.move.bind(files);
+      files.move = (source, destination) => {
+        if (destination !== filename) return move(source, destination);
+        files.remove(destination);
+        throw new Error("Move was interrupted");
+      };
+    }
+    const release = problem === "version" ? { ...fixture.release, assets: [{ ...fixture.release.assets[0],
+      size: Buffer.byteLength(widgetSource), digest: `sha256:${createHash("sha256").update(widgetSource).digest("hex")}` }] } : fixture.release;
+    const state = await runNative({ files, filename, selections: [2, 0, 0], request: async (url) => {
+      if (url.hostname === "api.github.com") return response(200, [release]);
+      if (problem === "redirect") return { ...response(200, fixture.code), redirect: "https://example.org/foreign.js" };
+      if (problem === "digest") return response(200, `!${fixture.code.slice(1)}`);
+      return response(200, problem === "version" ? widgetSource : fixture.code);
+    } });
+    assert.equal(state.alerts[2].title, "Не удалось обновить скрипт");
+    assert.equal(files.readString(filename), widgetSource);
+    assert.equal(files.fileExists("/documents/Расписание (резервная копия).js"), problem === "file move");
+    assert.ok([...files.files.keys()].every(name => !name.endsWith(".tmp")));
   }
 });
 
@@ -955,12 +1245,76 @@ test("the Large renderer places both day sections inside its compact iPhone heig
   assert.ok(usedHeight <= homeWidgetHeight("large"), `Fixed layout uses ${usedHeight}pt`);
 });
 
+test("the Large footer action rechecks a fresh cache with ETags and updates the displayed check time", async () => {
+  const telegramUrl = "https://t.me/DemoScheduleBot";
+  const files = configuredFiles({ ...SETTINGS, mode: "today", telegramUrl });
+  const options = { files, runsInWidget: true, widgetFamily: "large" };
+  const first = await runNative({
+    ...options,
+    request: async url => response(200, url.searchParams.get("date") === DATE ? fixture.denseMonday : fixture.emptyTuesday,
+      { ETag: '"first"' }),
+  });
+  const footer = first.widget.children.at(-1);
+  const button = footer.children.find(element => element.action);
+  assert.equal(first.widget.url, telegramUrl);
+  assert.equal(button?.action.title, "Проверить расписание");
+  assert.deepEqual(flatten(footer).map(element => element.text).filter(Boolean),
+    ["● Актуально", button.action.title, "Проверено 07.12 10:30"]);
+
+  const now = TIME + MINUTE;
+  const normal = await runNative({ ...options, now });
+  assert.equal(normal.requests, 0);
+  const small = await runNative({ ...options, now, widgetFamily: "small", widgetAction: button.action });
+  assert.equal(small.requests, 0);
+  assert.ok(!flatten(small.widget).some(element => element.action));
+
+  const checks = [];
+  const checked = await runNative({
+    ...options, now, widgetAction: button.action,
+    request: async (url, headers) => {
+      checks.push([url.searchParams.get("date"), headers["If-None-Match"]]);
+      return response(304);
+    },
+  });
+  assert.deepEqual(checks, [[DATE, '"first"'], [fixture.emptyTuesday.date, '"first"']]);
+  assert.equal(checked.completed, 1);
+  assert.equal(checked.alerts.length, 0);
+  assert.ok(flatten(checked.widget).some(element => element.text === "Проверено 07.12 10:31"));
+
+  const reloaded = await runNative({ ...options, now });
+  assert.equal(reloaded.requests, 0);
+  assert.ok(flatten(reloaded.widget).some(element => element.text === "Проверено 07.12 10:31"));
+});
+
+test("the Large footer action keeps the last schedule and honors Retry-After", async () => {
+  const files = configuredFiles({ ...SETTINGS, mode: "today" });
+  const options = { files, runsInWidget: true, widgetFamily: "large" };
+  const first = await runNative({
+    ...options,
+    request: async url => response(200, url.searchParams.get("date") === DATE ? fixture.denseMonday : fixture.emptyTuesday),
+  });
+  const widgetAction = flatten(first.widget).find(element => element.action).action;
+  const failure = await runNative({
+    ...options, widgetAction, now: TIME + MINUTE,
+    request: async () => response(429, "", { "Retry-After": "600" }),
+  });
+  assert.equal(failure.requests, 1);
+  const retry = await runNative({ ...options, widgetAction, now: TIME + 7 * MINUTE });
+  assert.equal(retry.requests, 0);
+  const texts = flatten(retry.widget).map(element => element.text);
+  assert.ok(texts.includes("● Сбой API"));
+  assert.ok(texts.includes("Проверено 07.12 10:30"));
+  assert.ok(texts.includes("История архитектуры"));
+});
+
 test("a new home widget prompts setup and opens the Scriptable script on tap", async () => {
   const state = await runNative({ runsInWidget: true });
   assert.equal(state.completed, 1);
   assert.equal(state.requests, 0);
   assert.equal(state.widget.url, "scriptable:///run");
   assert.ok(flatten(state.widget).some(element => /не настроен/i.test(element.text || "")));
+  const large = await runNative({ runsInWidget: true, widgetFamily: "large" });
+  assert.ok(!flatten(large.widget).some(element => element.action));
 });
 
 test("initial setup stores the catalog selection and a second widget can override its group", async () => {
