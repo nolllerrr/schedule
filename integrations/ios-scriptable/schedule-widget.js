@@ -1,6 +1,13 @@
 // Variables used by Scriptable.
 // icon-color: blue; icon-glyph: calendar;
 
+const SCRIPT_VERSION = "1.0.1";
+const SCHEDULE_CHECK_ACTION = "check-schedule";
+const UPDATE_REPO = "nolllerrr/schedule";
+const UPDATE_ASSET = "schedule-widget.js";
+const UPDATE_INDEX = `https://api.github.com/repos/${UPDATE_REPO}/releases?per_page=30`;
+const MAX_UPDATE_BYTES = 256_000;
+const BACKUP_SUFFIX = " (резервная копия).js";
 const MINUTE = 60_000;
 const DAY = 1_440 * MINUTE;
 const CHECK_INTERVAL = 15 * MINUTE;
@@ -304,6 +311,21 @@ function upcomingLessons(lessons, now) {
     .sort((left, right) => instant(left.start_at) - instant(right.start_at) || left.position - right.position);
 }
 
+function datedResponseIsNewer(day, forecast) {
+  if (!day?.data || !forecast?.data) return false;
+  const daySourceAt = instant(day.data.freshness.last_updated_at);
+  const forecastSourceAt = instant(forecast.data.freshness.last_updated_at);
+  if (Number.isFinite(daySourceAt) && Number.isFinite(forecastSourceAt) && daySourceAt !== forecastSourceAt) {
+    return daySourceAt > forecastSourceAt;
+  }
+  return day.checkedAt > forecast.checkedAt;
+}
+
+function recordIsStale(record, now) {
+  return Boolean(record?.data && (record.issue || record.data.freshness.status === "stale" ||
+    record.data.freshness.source_status === "unavailable" || now - record.checkedAt >= 45 * MINUTE));
+}
+
 function shortDate(date) {
   return `${date.slice(8, 10)}.${date.slice(5, 7)}`;
 }
@@ -413,7 +435,7 @@ function visibleLessons(lessons, focus, limit) {
 
 // The renderer uses these same heights for its fixed rows and section headers.
 const MEDIUM_LAYOUT = { padding: 8, header: 24, headerGap: 3, row: 15, footerGap: 1, footer: 14 };
-const LARGE_LAYOUT = { padding: 12, header: 23, status: 15, sectionGap: 5, section: 19, row: 17, detailedRow: 26, footerGap: 3, footer: 15 };
+const LARGE_LAYOUT = { padding: 12, header: 23, status: 15, sectionGap: 5, section: 19, row: 17, detailedRow: 26, footerGap: 3, footer: 30 };
 
 // iPhone sizes in points from https://developer.apple.com/design/human-interface-guidelines/widgets#iOS-dimensions
 // In each entry: screen width, screen height, Medium height, Large height.
@@ -492,8 +514,11 @@ function buildViewModel({ family, settings, today = null, tomorrow = null, next 
   const unknown = lessons.find(lesson => lessonState(lesson, now) === "unknown");
   const localNext = upcomingLessons(lessons, now)[0];
   const dayFinished = lessons.length > 0 && !current && !localNext && !unknown;
-  const remoteNext = next?.data?.date === todayDate && next.data.next ? selectLessons([next.data.next], settings.subgroup)[0] : null;
-  const alternativeNext = alternative?.lesson;
+  const forecastStillApplies = (lesson, record) => lesson &&
+    (!followingDay || lesson.date !== tomorrowDate || !datedResponseIsNewer(tomorrow, record));
+  const candidate = next?.data?.date === todayDate && next.data.next ? selectLessons([next.data.next], settings.subgroup)[0] : null;
+  const remoteNext = forecastStillApplies(candidate, next) ? candidate : null;
+  const alternativeNext = forecastStillApplies(alternative?.lesson, alternative?.record) ? alternative.lesson : null;
   const alternativeCurrent = !mainDay && alternativeNext?.date === todayDate && lessonState(alternativeNext, now) === "current" ? alternativeNext : null;
   const future = auto && !displayTomorrow ? upcomingLessons([...tomorrowLessons, ...[remoteNext, alternativeNext].filter(Boolean)], now)[0] : null;
   const nearest = localNext || future;
@@ -509,7 +534,7 @@ function buildViewModel({ family, settings, today = null, tomorrow = null, next 
   const displayed = [displayRecord, ...(hasTomorrow && followingDay ? [tomorrow] : []),
     ...(future && nearest === future ? [nextRecord] : [])].filter(record => record?.data);
   const sourceFailed = displayed.some(record => record.data.freshness.source_status === "unavailable");
-  const stale = displayed.some(record => record.data.freshness.status === "stale" || record.issue || now - record.checkedAt >= 45 * MINUTE);
+  const stale = displayed.some(record => recordIsStale(record, now));
   const sourceUnknown = displayed.some(record => record.data.freshness.status === "unknown");
   const checkedAt = displayRecord?.data && displayRecord.checkedAt;
   const secondaryIssue = hasTomorrow || family === "medium" ? (displayTomorrow ? today?.issue : tomorrow?.issue) : null;
@@ -526,8 +551,17 @@ function buildViewModel({ family, settings, today = null, tomorrow = null, next 
   else if (!lessons.length) stateLabel = `${dateText} нет занятий`;
   else if (unknown) stateLabel = "Время уточняется";
   else stateLabel = "Все пары закончились";
-  const tomorrowMessage = !followingDay ? "Нет данных" : followingDay.status === "not_published" ?
-    "Не опубликовано" : tomorrowLessons.length ? "" : "Нет занятий";
+  const forecastTomorrow = auto && [remoteNext, alternativeNext].some(lesson => lesson?.date === tomorrowDate);
+  let tomorrowMessage = "";
+  if (!tomorrowLessons.length) {
+    if (forecastTomorrow) tomorrowMessage = "Полный список недоступен";
+    else if (!followingDay) tomorrowMessage = "Нет данных";
+    else if (today?.issue || recordIsStale(tomorrow, now) || followingDay.freshness.status === "unknown") {
+      tomorrowMessage = "Не удалось проверить";
+    } else {
+      tomorrowMessage = followingDay.status === "not_published" ? "Не опубликовано" : "Нет занятий";
+    }
+  }
   const nextLabel = nearest ? ["Далее", nearest.date !== displayDate && shortDate(nearest.date),
     timeAt(instant(nearest.start_at), timezone), nearest.discipline].filter(Boolean).join(" · ") : "";
   const relativeFocus = focus?.state === "current" ? "Сейчас" : focus?.date === todayDate ? "Сегодня" : focus?.date === tomorrowDate ? "Завтра" : "";
@@ -590,10 +624,10 @@ async function loadSchedule({ family, settings, cache, request, now, force = fal
   const group = settings.group;
   const groupQuery = `group=${encodeURIComponent(group)}`;
   const prefix = `${settings.apiBase}/api/v1/schedule`;
-  const resource = (url, date, validate, cacheOnly) => loadResource({ url, key: [url, group, settings.subgroup, date],
-    validate, request, cache, now, force, cacheOnly });
-  const day = (date, cacheOnly = false) => resource(`${prefix}?${groupQuery}&date=${date}`, date,
-    data => validateDay(data, group, date), cacheOnly);
+  const resource = (url, date, validate, cacheOnly, revalidate = false) => loadResource({ url, key: [url, group, settings.subgroup, date],
+    validate, request, cache, now, force: force || revalidate, cacheOnly });
+  const day = (date, cacheOnly = false, revalidate = false) => resource(`${prefix}?${groupQuery}&date=${date}`, date,
+    data => validateDay(data, group, date), cacheOnly, revalidate);
   const tomorrowMode = settings.mode === "tomorrow";
   const selectedDate = () => tomorrowMode ? shiftDate(todayDate, 1) : todayDate;
   let primary = await day(selectedDate());
@@ -625,6 +659,11 @@ async function loadSchedule({ family, settings, cache, request, now, force = fal
     blocked || !!tomorrow?.issue);
   const candidate = next?.data?.next;
   if (blocked && !tomorrow) tomorrow = await day(tomorrowDate, true);
+  if (!blocked && !next?.issue && tomorrow?.data && !tomorrow.issue && !tomorrowLessons.length && candidate?.date === tomorrowDate &&
+      tomorrow.checkedAt < next.checkedAt && selectLessons([candidate], settings.subgroup).length && !datedResponseIsNewer(tomorrow, next)) {
+    // A forecast can see a new publication before the separately cached day expires.
+    tomorrow = await day(tomorrowDate, false, true);
+  }
 
   let alternative;
   if (settings.subgroup && candidate && !selectLessons([candidate], settings.subgroup).length) {
@@ -702,6 +741,178 @@ async function tell(title, message) {
   await alert.presentAlert();
 }
 
+function parseVersion(version) {
+  if (typeof version !== "string" || !/^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/.test(version)) return null;
+  return version.split(".").map(Number);
+}
+
+function compareVersions(left, right) {
+  for (let i = 0; i < 3; i++) {
+    if (left[i] !== right[i]) return left[i] - right[i];
+  }
+  return 0;
+}
+
+function latestWidgetRelease(releases) {
+  if (!Array.isArray(releases)) throw new Error("GitHub вернул неверный список выпусков.");
+  const current = parseVersion(SCRIPT_VERSION);
+  let latest;
+  for (const release of releases) {
+    const version = typeof release?.tag_name === "string" && release.tag_name.startsWith("scriptable-v") ? release.tag_name.slice(12) : "";
+    const parts = parseVersion(version);
+    if (release?.draft !== false || release.prerelease !== false || !parts || compareVersions(parts, latest?.parts || current) <= 0) continue;
+    latest = { release, version, parts };
+  }
+  if (!latest) return null;
+
+  const { release, version } = latest;
+  const url = `https://github.com/${UPDATE_REPO}/releases/download/${release.tag_name}/${UPDATE_ASSET}`;
+  const asset = Array.isArray(release.assets) && release.assets.find(item => item?.name === UPDATE_ASSET);
+  if (!asset || asset.state !== "uploaded" || asset.browser_download_url !== url ||
+      !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > MAX_UPDATE_BYTES ||
+      typeof asset.digest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(asset.digest)) {
+    throw new Error("В выпуске нет проверяемого файла скрипта.");
+  }
+  const notes = typeof release.body === "string" ? release.body.trim() : "";
+  return { version, url, size: asset.size, hash: asset.digest.slice(7), notes: notes.length > 420 ? `${notes.slice(0, 420)}…` : notes };
+}
+
+// SHA-256 over the exact bounded bytes returned by Scriptable's Data API.
+function sha256(bytes) {
+  const constants = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  const hash = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  const padded = new Uint8Array(Math.ceil((bytes.length + 9) / 64) * 64);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(padded.length - 4, bytes.length * 8);
+  const words = new Uint32Array(64);
+  const rotate = (word, n) => (word >>> n) | (word << (32 - n));
+
+  for (let start = 0; start < padded.length; start += 64) {
+    for (let i = 0; i < 16; i++) words[i] = view.getUint32(start + 4 * i);
+    for (let i = 16; i < 64; i++) {
+      const x = words[i - 15];
+      const y = words[i - 2];
+      words[i] = words[i - 16] + (rotate(x, 7) ^ rotate(x, 18) ^ (x >>> 3)) + words[i - 7] + (rotate(y, 17) ^ rotate(y, 19) ^ (y >>> 10));
+    }
+    let [a, b, c, d, e, f, g, h] = hash;
+    for (let i = 0; i < 64; i++) {
+      const sum1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25);
+      const choice = (e & f) ^ (~e & g);
+      const temp1 = h + sum1 + choice + constants[i] + words[i];
+      const sum0 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22);
+      const majority = (a & b) ^ (a & c) ^ (b & c);
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + sum0 + majority) >>> 0;
+    }
+    [a, b, c, d, e, f, g, h].forEach((word, i) => { hash[i] += word; });
+  }
+  return Array.from(hash, word => word.toString(16).padStart(8, "0")).join("");
+}
+
+function assetHost(url) {
+  return typeof url === "string" && /^https:\/\/(?:release-assets|objects)\.githubusercontent\.com\//.test(url);
+}
+
+async function githubUpdateRequest(url, asset = false) {
+  const request = new Request(url);
+  request.headers = { Accept: asset ? "application/octet-stream" : "application/vnd.github+json" };
+  request.timeoutInterval = 10;
+  request.onRedirect = destination => asset && assetHost(destination.url) ? destination : null;
+  let result;
+  try {
+    result = asset ? await request.load() : await request.loadString();
+  } catch {
+    throw new Error("Проверьте подключение к GitHub и попробуйте снова.");
+  }
+  const response = request.response;
+  if (response?.statusCode !== 200 || (response.url !== url && !(asset && assetHost(response.url)))) {
+    throw new Error("GitHub не смог отдать обновление. Попробуйте позже.");
+  }
+  return result;
+}
+
+function installedVersion(data) {
+  const header = data?.toRawString("UTF-8")?.slice(0, 1024);
+  // Scriptable may prepend its own icon and editor metadata when saving a file.
+  return /^const SCRIPT_VERSION = "([\d.]+)";\r?$/m.exec(header || "")?.[1];
+}
+
+function scriptStorage(local, path) {
+  if (typeof path !== "string" || !path.startsWith("/") || !path.endsWith(".js") || path.endsWith(BACKUP_SUFFIX) || path.split("/").includes("..")) return null;
+  const normalized = value => value.replace(/^\/private(?=\/var\/)/, "").replace(/\/+$/, "");
+  const inDocuments = files => normalized(path).startsWith(`${normalized(files.documentsDirectory())}/`);
+  if (inDocuments(local)) return local;
+  try {
+    const cloud = FileManager.iCloud();
+    if (inDocuments(cloud)) return cloud;
+  } catch {
+    // FileManager.iCloud() is unavailable when iCloud Drive is disabled.
+  }
+  return null;
+}
+
+function putUpdateFile(files, path, data) {
+  const temporary = `${path}.${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    files.write(temporary, data);
+    files.move(temporary, path);
+  } finally {
+    if (files.fileExists(temporary)) files.remove(temporary);
+  }
+}
+
+function installWidgetUpdate(files, path, data, update) {
+  const bytes = data?.getBytes();
+  if (bytes?.length !== update.size || sha256(bytes) !== update.hash || installedVersion(data) !== update.version) {
+    throw new Error("Файл выпуска не прошёл проверку размера, контрольной суммы или версии.");
+  }
+  const original = files.read(path);
+  if (installedVersion(original) !== SCRIPT_VERSION) throw new Error("Файл скрипта изменился. Запустите его ещё раз.");
+  const backup = `${path.slice(0, -3)}${BACKUP_SUFFIX}`;
+  putUpdateFile(files, backup, original);
+  try {
+    putUpdateFile(files, path, data);
+  } catch {
+    if (!files.fileExists(path)) files.copy(backup, path);
+    throw new Error("Не удалось заменить файл. Предыдущий код сохранён в резервной копии.");
+  }
+}
+
+async function checkWidgetUpdate(local, path) {
+  try {
+    const releases = responseJson(await githubUpdateRequest(UPDATE_INDEX));
+    const update = latestWidgetRelease(releases);
+    if (!update) return await tell("Обновлений нет", `Установлена версия ${SCRIPT_VERSION}.`);
+    const files = scriptStorage(local, path);
+    if (!files) return await tell("Откройте основной скрипт", "Запустите установленный скрипт расписания из библиотеки Scriptable.");
+    const description = [`Установлена версия ${SCRIPT_VERSION}.`, update.notes].filter(Boolean).join("\n\n");
+    if (await optionsAlert(`Доступна версия ${update.version}`, description, ["Установить"]) !== 0) return;
+    const data = await githubUpdateRequest(update.url, true);
+    installWidgetUpdate(files, path, data, update);
+    await tell("Скрипт обновлён", `Версия ${update.version} установлена. Запустите скрипт ещё раз. Настройки виджета сохранены.`);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Попробуйте ещё раз в Scriptable.";
+    await tell("Не удалось обновить скрипт", message);
+  }
+}
+
 async function chooseGroup(groups) {
   const table = new UITable();
   const header = new UITableRow();
@@ -757,37 +968,6 @@ async function configure(settings, cache, files, folder) {
   await tell("Настройки сохранены", `Группа ${group}. Добавьте виджет Scriptable и выберите этот скрипт.`);
 }
 
-function demoSchedule(family, theme, scenario = "current", height) {
-  const date = "2026-12-01";
-  const nextDate = "2026-12-02";
-  const timezone = DEFAULTS.timezone;
-  const group = { id: "ДЕМО-21", name: "ДЕМО-21" };
-  const freshness = { status: "fresh", source_status: "available", last_updated_at: "2026-12-01T06:00:00Z" };
-  const titles = ["Инженерная графика", "Проектирование энергоэффективных зданий и сооружений",
-    "Классный час", "Строительные материалы", "Технология строительных процессов", "Охрана труда", "Геодезия", "Физическая культура"];
-  const starts = ["08:30", "10:10", "11:45", "12:30", "14:10", "15:50", "17:30", "19:10"];
-  const ends = ["10:00", "11:40", "12:05", "14:00", "15:40", "17:20", "19:00", "20:40"];
-  const makeLesson = (day, position) => {
-    const index = position - 1;
-    const number = index === 2 ? null : position <= 2 ? position : index;
-    const discipline = titles[index];
-    const teacher = "Александрова М. И.";
-    const room = index === 7 ? "Спортивный зал" : String(201 + index);
-    return { date: day, number, position, label: number === null ? "Классный час" : `${number} пара`, discipline, teacher, room,
-      start_at: `${day}T${starts[index]}:00+03:00`, end_at: `${day}T${ends[index]}:00+03:00`, replacement: null,
-      segments: [{ discipline, teacher, room, subgroup: null }] };
-  };
-  const now = instant(`${date}T${scenario === "finished" ? "21:05" : "10:30"}:00+03:00`);
-  const todayLessons = scenario === "unpublished" ? [] : titles.map((_, index) => makeLesson(date, index + 1));
-  const tomorrowLessons = [makeLesson(nextDate, 1), makeLesson(nextDate, 2)];
-  const today = { data: { group, timezone, date, status: todayLessons.length ? "available" : "not_published", lessons: todayLessons, freshness },
-    checkedAt: now - (scenario === "offline" ? 120 : 12) * MINUTE, issue: scenario === "offline" ? "offline" : null };
-  const tomorrow = { data: { group, timezone, date: nextDate, status: "available", lessons: tomorrowLessons, freshness },
-    checkedAt: today.checkedAt, issue: today.issue };
-  const settings = { ...DEFAULTS, group: group.id, timezone, theme };
-  return { settings, model: buildViewModel({ family, settings, today, tomorrow, now, height }) };
-}
-
 async function previewFamily() {
   const choice = await optionsAlert("Размер виджета", "", ["Маленький", "Средний", "Большой", "Прямоугольный · экран блокировки",
     "Круглый · экран блокировки", "Строка · экран блокировки"]);
@@ -823,16 +1003,17 @@ async function runScriptable() {
         issue = "parameter";
       }
       if (!settings.apiBase || !settings.group) issue ||= "setup";
-      const schedule = issue ? { settings } : await loadSchedule({ family, settings, cache, request: scriptableRequest, now: Date.now() });
+      const force = family === "large" && args.widgetAction?.id === SCHEDULE_CHECK_ACTION;
+      const schedule = issue ? { settings } : await loadSchedule({ family, settings, cache, request: scriptableRequest, now: Date.now(), force });
       const model = buildViewModel({ family, ...schedule, now: Date.now(), issue, height: scriptableWidgetHeight(family) });
-      const widget = renderWidget(model, { ...settings, telegramUrl: issue ? "" : settings.telegramUrl });
+      const widget = renderWidget(model, settings, { checkSchedule: !issue });
       if (issue || !settings.telegramUrl) widget.url = URLScheme.forRunningScript();
       Script.setWidget(widget);
       return;
     }
 
-    const action = await optionsAlert("Расписание", saved.group ? `Учебная группа ${saved.group}` : "Виджет ещё не настроен.",
-      ["Настроить", "Проверить расписание", "Демо без сети"]);
+    const action = await optionsAlert(`Расписание · ${SCRIPT_VERSION}`, saved.group ? `Учебная группа ${saved.group}` : "Виджет ещё не настроен.",
+      ["Настроить", "Проверить расписание", "Проверить обновление"]);
     if (action === 0) return await configure(saved, cache, files, folder);
     if (action === 1) {
       if (!saved.apiBase || !saved.group) return await tell("Виджет не настроен", "Выберите «Настроить» при запуске скрипта.");
@@ -841,17 +1022,7 @@ async function runScriptable() {
       const schedule = await loadSchedule({ family, settings: saved, cache, request: scriptableRequest, now: Date.now(), force: true });
       return await showPreview(buildViewModel({ family, ...schedule, now: Date.now(), height: scriptableWidgetHeight(family) }), schedule.settings);
     }
-    if (action === 2) {
-      const scenario = ["current", "finished", "unpublished", "offline"][await optionsAlert("Демо без сети", "Синтетические данные",
-        ["Идёт пара", "Все пары закончились", "Расписание не опубликовано", "Нет интернета, есть кеш"])];
-      if (!scenario) return;
-      const family = await previewFamily();
-      if (!family) return;
-      const theme = THEMES[await optionsAlert("Тема предпросмотра", "", ["Как в системе", "Светлая", "Тёмная"])];
-      if (!theme) return;
-      const { model, settings } = demoSchedule(family, theme, scenario, scriptableWidgetHeight(family));
-      return await showPreview(model, settings);
-    }
+    if (action === 2) return await checkWidgetUpdate(files, typeof module === "undefined" ? null : module.filename);
   } finally {
     Script.complete();
   }
@@ -993,7 +1164,7 @@ function widgetDetailedLesson(parent, lesson, colors) {
   row.addSpacer(null);
 }
 
-function widgetFooter(widget, model, colors, { height = 0, trailing = "", compact = false } = {}) {
+function widgetFooter(widget, model, colors, { height = 0, trailing = "", compact = false, checkSchedule = false } = {}) {
   const warning = model.issueShortLabel || model.sourceShortLabel;
   const status = compact ? warning : model.freshnessLabel;
   const updated = compact && warning ? model.updatedLabel.replace(/^Проверено\s+/u, "") : model.updatedLabel;
@@ -1005,6 +1176,16 @@ function widgetFooter(widget, model, colors, { height = 0, trailing = "", compac
     widgetText(footer, compact ? status : "● " + status, Font.mediumSystemFont(compact ? 9 : 10), color);
   }
   footer.addSpacer(null);
+  if (checkSchedule && typeof footer.setAction === "function") {
+    const label = "Проверить расписание";
+    const button = widgetHorizontal(footer, 0, height);
+    button.setPadding(0, 8, 0, 8);
+    button.cornerRadius = 9;
+    button.backgroundColor = colors.selection;
+    widgetText(button, label, Font.semiboldSystemFont(10), colors.accent);
+    button.setAction(label, { id: SCHEDULE_CHECK_ACTION });
+    footer.addSpacer(null);
+  }
   if (updated) {
     widgetText(footer, updated, Font.regularSystemFont(9), colors.secondary);
   }
@@ -1073,7 +1254,7 @@ function widgetLargeSection(widget, title, date, rows, hidden, empty, colors) {
   }
 }
 
-function widgetLarge(widget, model, colors) {
+function widgetLarge(widget, model, colors, checkSchedule) {
   const layout = LARGE_LAYOUT;
   widgetTitle(widget, model.group || "Расписание", model.dateLabel, colors, layout.header, 18);
   if (model.statusLabel) {
@@ -1085,7 +1266,7 @@ function widgetLarge(widget, model, colors) {
     widgetLargeSection(widget, "Завтра", model.tomorrowDateLabel, model.tomorrowRows, model.tomorrowHidden, model.tomorrowMessage, colors);
   }
   widget.addSpacer(layout.footerGap);
-  widgetFooter(widget, model, colors, { height: layout.footer });
+  widgetFooter(widget, model, colors, { height: layout.footer, checkSchedule });
 }
 
 function widgetAccessory(widget, model) {
@@ -1127,7 +1308,7 @@ function widgetAccessory(widget, model) {
   widget.addSpacer(null);
 }
 
-function renderWidget(model, settings) {
+function renderWidget(model, settings, { checkSchedule = false } = {}) {
   const widget = new ListWidget();
   if (settings.telegramUrl) widget.url = settings.telegramUrl;
   if (model.refreshAt) widget.refreshAfterDate = model.refreshAt;
@@ -1145,7 +1326,7 @@ function renderWidget(model, settings) {
     widgetMedium(widget, model, colors);
   } else {
     widget.setPadding(LARGE_LAYOUT.padding, 14, LARGE_LAYOUT.padding, 14);
-    widgetLarge(widget, model, colors);
+    widgetLarge(widget, model, colors, checkSchedule);
   }
   return widget;
 }
@@ -1159,7 +1340,7 @@ async function presentWidget(widget, family) {
 
 if (typeof module !== "undefined" && typeof Script === "undefined") {
   module.exports = { parseWidgetParameter, dateAt, shiftDate, validateDay, validateNext, validateGroups, selectLessons, lessonState,
-    buildViewModel, makeCache, loadResource, loadSchedule, demoSchedule, renderWidget, presentWidget, shortenDiscipline, homeWidgetHeight };
+    buildViewModel, makeCache, loadResource, loadSchedule, renderWidget, presentWidget, shortenDiscipline, homeWidgetHeight, sha256 };
 } else {
   await runScriptable();
 }
