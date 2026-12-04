@@ -4,6 +4,7 @@ import json
 import os
 import random
 import re
+import secrets
 import sqlite3
 import tempfile
 from contextlib import closing, contextmanager
@@ -26,7 +27,7 @@ from schedule_bot.reports.storage import ReportRepositoryMixin, migrate_reports
 
 
 class ScheduleRepository(ReportRepositoryMixin):
-    SCHEMA_VERSION = 12
+    SCHEMA_VERSION = 13
     BUSY_TIMEOUT_MS = 5_000
     NOTIFICATION_TTL = timedelta(days=7)
 
@@ -112,6 +113,8 @@ class ScheduleRepository(ReportRepositoryMixin):
                         self._migrate_to_v11(connection)
                     elif target_version == 12:
                         migrate_reports(connection)
+                    elif target_version == 13:
+                        self._migrate_to_v13(connection)
                     else:  # pragma: no cover - guards future migration mistakes
                         raise RuntimeError(
                             f"Missing database migration to version {target_version}"
@@ -484,6 +487,36 @@ class ScheduleRepository(ReportRepositoryMixin):
     @staticmethod
     def _migrate_to_v11(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE notification_outbox ADD COLUMN card_payload TEXT")
+
+    @staticmethod
+    def _migrate_to_v13(connection: sqlite3.Connection) -> None:
+        connection.execute("""
+            CREATE TABLE widget_campaign_activation (
+                active INTEGER PRIMARY KEY CHECK(active = 1)
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE widget_reminders (
+                user_id INTEGER PRIMARY KEY REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending', 'uncertain', 'sent', 'failed', 'cancelled')),
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                message_id INTEGER,
+                callback_token TEXT,
+                choice TEXT CHECK(choice IN ('installed', 'dismissed')),
+                revision INTEGER NOT NULL DEFAULT 0,
+                CHECK((status = 'sent') = (message_id IS NOT NULL)),
+                CHECK((status IN ('uncertain', 'sent')) = (callback_token IS NOT NULL)),
+                CHECK(choice IS NULL OR status = 'sent')
+            )
+        """)
+        connection.execute("""
+            CREATE INDEX idx_widget_reminders_due
+            ON widget_reminders(next_attempt_at, user_id)
+            WHERE status = 'pending'
+        """)
 
     @staticmethod
     def _source_state(
@@ -1187,9 +1220,25 @@ class ScheduleRepository(ReportRepositoryMixin):
         role: Literal["student", "teacher"],
         target: str,
         notifications: bool | None = None,
+        enqueue_widget: bool = False,
     ) -> None:
         self.initialize()
+        timestamp = self._utc_timestamp(None)
         with self._connect() as connection:
+            offer_widget = False
+            if enqueue_widget and role == "student":
+                connection.execute("BEGIN IMMEDIATE")
+                offer_widget = bool(
+                    connection.execute(
+                        """
+                        SELECT EXISTS(SELECT 1 FROM widget_campaign_activation)
+                           AND NOT EXISTS(
+                               SELECT 1 FROM user_profiles WHERE user_id = ? AND role = 'student'
+                           )
+                        """,
+                        (user_id,),
+                    ).fetchone()[0]
+                )
             connection.execute(
                 """
                 INSERT INTO user_profiles(user_id, role, target, notifications, updated_at)
@@ -1206,10 +1255,20 @@ class ScheduleRepository(ReportRepositoryMixin):
                     role,
                     target,
                     int(notifications) if notifications is not None else 1,
-                    datetime.now(timezone.utc).isoformat(),
+                    timestamp,
                     int(notifications) if notifications is not None else None,
                 ),
             )
+            if offer_widget:
+                connection.execute(
+                    """
+                    INSERT INTO widget_reminders(user_id, updated_at)
+                    SELECT user_id, ? FROM user_profiles
+                    WHERE user_id = ? AND notifications = 1
+                    ON CONFLICT(user_id) DO NOTHING
+                    """,
+                    (timestamp, user_id),
+                )
             connection.commit()
 
     def get_profile(self, user_id: int) -> dict[str, object] | None:
@@ -1239,6 +1298,177 @@ class ScheduleRepository(ReportRepositoryMixin):
                 ),
             )
             connection.commit()
+
+    def widget_campaign_count(self) -> int:
+        """Preview the number of students currently eligible for the campaign."""
+        self.initialize()
+        with self._connect() as connection:
+            return int(connection.execute("""
+                SELECT count(*) FROM user_profiles AS profile
+                WHERE profile.role = 'student' AND profile.notifications = 1
+                  AND NOT EXISTS(
+                      SELECT 1 FROM widget_reminders AS reminder WHERE reminder.user_id = profile.user_id
+                  )
+            """).fetchone()[0])
+
+    def queue_widget_campaign(self, *, limit: int = 500) -> int:
+        """Activate the widget campaign and enroll at most one batch of existing students."""
+        if type(limit) is not int or limit < 1:
+            raise ValueError("Widget campaign limit must be positive")
+        self.initialize()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "INSERT INTO widget_campaign_activation(active) VALUES (1) ON CONFLICT DO NOTHING"
+            )
+            cursor = connection.execute(
+                """
+                INSERT INTO widget_reminders(user_id, updated_at)
+                SELECT profile.user_id, ? FROM user_profiles AS profile
+                WHERE profile.role = 'student' AND profile.notifications = 1
+                  AND NOT EXISTS(
+                      SELECT 1 FROM widget_reminders AS reminder WHERE reminder.user_id = profile.user_id
+                  )
+                ORDER BY profile.user_id
+                LIMIT ?
+                ON CONFLICT(user_id) DO NOTHING
+                """,
+                (self._utc_timestamp(None), limit),
+            )
+            connection.commit()
+            return cursor.rowcount
+
+    def pending_widget_deliveries(self, *, limit: int, now: datetime) -> list[int]:
+        if type(limit) is not int or limit < 1:
+            raise ValueError("Widget delivery limit must be positive")
+        self.initialize()
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT user_id FROM widget_reminders
+                WHERE status = 'pending' AND next_attempt_at <= ?
+                ORDER BY next_attempt_at, user_id
+                LIMIT ?
+                """,
+                (self._utc_timestamp(now), limit),
+            ).fetchall()
+        return [int(row["user_id"]) for row in rows]
+
+    def begin_widget_delivery(self, user_id: int, *, now: datetime) -> tuple[int, str] | None:
+        """Record the attempt and its callback token before calling Telegram."""
+        self.initialize()
+        timestamp = self._utc_timestamp(now)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT reminder.attempts, reminder.choice, profile.role, profile.notifications
+                FROM widget_reminders AS reminder
+                JOIN user_profiles AS profile ON profile.user_id = reminder.user_id
+                WHERE reminder.user_id = ? AND reminder.status = 'pending'
+                  AND reminder.next_attempt_at <= ?
+                """,
+                (user_id, timestamp),
+            ).fetchone()
+            if row is None:
+                return None
+            eligible = (
+                row["role"] == "student" and row["notifications"] == 1 and row["choice"] is None
+            )
+            attempts = int(row["attempts"]) + int(eligible)
+            callback_token = secrets.token_urlsafe(12) if eligible else None
+            connection.execute(
+                """
+                UPDATE widget_reminders
+                SET status = ?, attempts = ?, updated_at = ?, callback_token = ?
+                WHERE user_id = ?
+                """,
+                ("uncertain" if eligible else "cancelled", attempts, timestamp, callback_token, user_id),
+            )
+            connection.commit()
+            return (attempts, callback_token) if callback_token is not None else None
+
+    def finish_widget_delivery(
+        self,
+        user_id: int,
+        *,
+        status: Literal["sent", "pending", "failed"],
+        now: datetime,
+        message_id: int | None = None,
+        retry_at: datetime | None = None,
+    ) -> bool:
+        if status not in ("sent", "pending", "failed"):
+            raise ValueError("Invalid widget delivery outcome")
+        if (
+            (status == "sent") != (message_id is not None)
+            or (status == "pending") != (retry_at is not None)
+        ):
+            raise ValueError("Widget delivery outcome must match its message ID or retry time")
+        if message_id is not None and (type(message_id) is not int or message_id < 1):
+            raise ValueError("Widget message ID must be positive")
+        self.initialize()
+        timestamp = self._utc_timestamp(now)
+        next_attempt_at = self._utc_timestamp(retry_at) if retry_at is not None else ""
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE widget_reminders
+                SET status = ?, message_id = ?, next_attempt_at = ?, updated_at = ?,
+                    callback_token = CASE WHEN ? = 'sent' THEN callback_token END
+                WHERE user_id = ? AND status = 'uncertain'
+                """,
+                (status, message_id, next_attempt_at, timestamp, status, user_id),
+            )
+            connection.commit()
+            return cursor.rowcount == 1
+
+    def apply_widget_choice(
+        self,
+        user_id: int,
+        *,
+        message_id: int,
+        callback_token: str,
+        revision: int,
+        action: Literal["installed", "dismissed", "undo"],
+    ) -> tuple[str | None, int] | None:
+        if action not in ("installed", "dismissed", "undo"):
+            raise ValueError("Invalid widget choice")
+        if type(message_id) is not int or message_id < 1:
+            return None
+        self.initialize()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT status, choice, revision FROM widget_reminders
+                WHERE user_id = ? AND callback_token = ?
+                  AND (status = 'uncertain' OR (status = 'sent' AND message_id = ?))
+                """,
+                (user_id, callback_token, message_id),
+            ).fetchone()
+            if row is None:
+                return None
+            # The handler validates the bot's own private message before
+            # recovery. Its callback token is specific to this send attempt.
+            if row["status"] == "uncertain" and (revision != 0 or action == "undo"):
+                return None
+            choice = row["choice"]
+            current_revision = int(row["revision"])
+            valid_transition = choice is not None if action == "undo" else choice is None
+            if revision != current_revision or not valid_transition:
+                return choice, current_revision
+            choice = None if action == "undo" else action
+            current_revision += 1
+            connection.execute(
+                """
+                UPDATE widget_reminders
+                SET status = 'sent', message_id = ?, choice = ?, revision = ?, updated_at = ?
+                WHERE user_id = ?
+                """,
+                (message_id, choice, current_revision, self._utc_timestamp(None), user_id),
+            )
+            connection.commit()
+            return choice, current_revision
 
     def delete_user_data(self, user_id: int, actor_key: str | Iterable[str]) -> bool:
         self.initialize()

@@ -38,7 +38,7 @@ def ready(repo, user=100, *, token=None, description="Аудитория дол�
 
 
 def test_fresh_and_repeated_initialization(repo):
-    assert repo.current_schema_version() == 12
+    assert repo.current_schema_version() == ScheduleRepository.SCHEMA_VERSION
     ScheduleRepository(repo.database_path).initialize()
     assert repo.get_profile(100) is None
 

@@ -220,3 +220,30 @@ image=$(python3 -c 'import json; print(json.load(open(".current-release.json"))[
 SCHEDULE_BOT_IMAGE="$image" docker compose -p schedule-bot --project-directory "$PWD" \
   -f "$compose_file" --profile api up --no-build --no-deps --wait api
 ```
+
+### Страница установки виджета
+
+Скопируйте [`widget-install.html`](widget-install.html) на хост и настройте точный маршрут `/widget` на том же HTTPS-адресе.
+
+Для Nginx добавьте в блок HTTPS-сервера:
+
+```nginx
+location = /widget {
+    alias /var/www/schedule/widget-install.html;
+    default_type text/html;
+    charset utf-8;
+}
+```
+
+Для Caddy храните HTML в отдельном каталоге, доступном внутри контейнера, и добавьте в блок сайта:
+
+```caddyfile
+handle /widget {
+    root * /data/schedule-setup-guide
+    rewrite * /widget-install.html
+    header Content-Type "text/html; charset=utf-8"
+    file_server
+}
+```
+
+Проверьте конфигурацию прокси и откройте страницу по HTTPS. В `WIDGET_GUIDE_URL` укажите полный адрес страницы, например `https://schedule.example.org/widget`. Сам виджет загружает расписание по адресу API, указанному внутри HTML. Если переносите API на другой хост, обновите оба адреса в инструкции.

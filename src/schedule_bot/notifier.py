@@ -5,7 +5,7 @@ import html
 import heapq
 import logging
 import os
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from dataclasses import dataclass
 from collections.abc import Iterable
 from contextlib import AsyncExitStack
@@ -20,6 +20,7 @@ from aiogram.exceptions import (
     TelegramMigrateToChat,
     TelegramRetryAfter,
 )
+from aiogram.types import LinkPreviewOptions
 from schedule_bot.analytics import UsageAnalytics
 from schedule_bot.domain import ImportResult
 from schedule_bot.delivery_audit import begin_attempt, record_attempt
@@ -31,10 +32,14 @@ from schedule_bot.schedule_media import change_photo, schedule_photo, snapshot_c
 from schedule_bot.schedule_controls import schedule_view_keyboard
 from schedule_bot.reports.service import notification_report_button, bind_report_message
 from schedule_bot.reports.delivery import ReportDelivery
+from schedule_bot.widget_reminders import widget_keyboard, widget_message, widget_send_once
 
 
 logger = logging.getLogger(__name__)
 _split_message = split_message  # Compatibility for callers of the former helper.
+_WIDGET_BATCH_SIZE = 10
+_WIDGET_MAX_ATTEMPTS = 5
+_WIDGET_REQUEST_TIMEOUT = 60
 _destination_locks: WeakKeyDictionary[
     asyncio.AbstractEventLoop, WeakValueDictionary[tuple[str, str, int], asyncio.Lock]
 ] = WeakKeyDictionary()
@@ -83,6 +88,7 @@ class ScheduleNotifier:
         private_interval: float = 1.1,
         group_interval: float = 3.1,
         clock: Callable[[], datetime] | None = None,
+        widget_guide_url: str | None = None,
     ) -> None:
         self.bot = bot
         self.repository = repository
@@ -99,14 +105,15 @@ class ScheduleNotifier:
         self._next_destination_at: dict[tuple[str, int], float] = {}
         self._destination_expirations: list[tuple[float, tuple[str, int]]] = []
         self._pause_until = 0.0
+        self._widget_text = widget_message(widget_guide_url) if widget_guide_url else None
         self.report_delivery = ReportDelivery(
-            bot, repository, admin_ids, wait_send_slot=self._wait_send_slot, clock=self._clock, pause=self._pause_reports,
+            bot, repository, admin_ids, wait_send_slot=self._wait_send_slot, clock=self._clock, pause=self._pause_delivery,
         )
 
     def wake_reports(self) -> None:
         self._pending_event.set()
 
-    def _pause_reports(self, seconds: float) -> None:
+    def _pause_delivery(self, seconds: float) -> None:
         self._pause_until = max(self._pause_until, monotonic() + max(1, seconds))
 
     async def notify_import(self, result: ImportResult) -> None:
@@ -191,6 +198,10 @@ class ScheduleNotifier:
                     await asyncio.sleep(0)
                     continue
                 try:
+                    await self.deliver_widget_pending()
+                except Exception as error:
+                    logger.warning("Widget reminder worker failed; retrying (%s)", type(error).__name__)
+                try:
                     await asyncio.wait_for(
                         self._pending_event.wait(), timeout=idle_seconds
                     )
@@ -198,6 +209,79 @@ class ScheduleNotifier:
                     pass
         finally:
             self._worker_running = False
+
+    async def deliver_widget_pending(self, *, limit: int = _WIDGET_BATCH_SIZE) -> int:
+        text = self._widget_text
+        if text is None:
+            return 0
+        async with self._delivery_lock:
+            if monotonic() < self._pause_until:
+                return 0
+            recipients = await repository_async(self.repository).pending_widget_deliveries(
+                limit=limit, now=self._clock(),
+            )
+            sent = 0
+            for user_id in recipients:
+                if self._pending_event.is_set() or monotonic() < self._pause_until:
+                    break
+                outcome = await self._deliver_widget(user_id, text)
+                if outcome == "stop":
+                    break
+                if outcome == "sent":
+                    sent += 1
+            else:
+                if len(recipients) == limit:
+                    self._pending_event.set()
+            return sent
+
+    async def _deliver_widget(self, user_id: int, text: str) -> Literal["sent", "skip", "stop"]:
+        await self._wait_send_slot("user", user_id)
+        async with _destination_lock(self.repository, "user", user_id):
+            if self._pending_event.is_set():
+                return "stop"
+            repo = repository_async(self.repository)
+            reservation = await repo.begin_widget_delivery(user_id, now=self._clock())
+            if reservation is None:
+                return "skip"
+            attempt, callback_token = reservation
+            markup = widget_keyboard(user_id, callback_token)
+
+            try:
+                async with asyncio.timeout(_WIDGET_REQUEST_TIMEOUT):
+                    with widget_send_once():
+                        message = await self.bot.send_message(
+                            user_id, text, parse_mode="HTML", reply_markup=markup,
+                            link_preview_options=LinkPreviewOptions(is_disabled=True),
+                        )
+            except TelegramRetryAfter as error:
+                retry_after = max(1, error.retry_after)
+                self._pause_delivery(retry_after)
+                now = self._clock()
+                if attempt < _WIDGET_MAX_ATTEMPTS:
+                    await repo.finish_widget_delivery(
+                        user_id, status="pending", now=now,
+                        retry_at=now + timedelta(seconds=retry_after),
+                    )
+                else:
+                    await repo.finish_widget_delivery(user_id, status="failed", now=now)
+                return "stop"
+            except (TelegramForbiddenError, TelegramBadRequest):
+                await repo.finish_widget_delivery(user_id, status="failed", now=self._clock())
+                return "skip"
+            except Exception as error:
+                # The reservation is already uncertain. Telegram might have
+                # accepted the message before the response was lost.
+                logger.warning("Widget reminder delivery uncertain (%s)", type(error).__name__)
+                return "stop"
+
+            message_id = getattr(message, "message_id", None)
+            if type(message_id) is not int or message_id <= 0:
+                logger.warning("Widget reminder delivery returned no usable message ID")
+                return "stop"
+            acknowledged = await repo.finish_widget_delivery(
+                user_id, status="sent", now=self._clock(), message_id=message_id,
+            )
+            return "sent" if acknowledged else "stop"
 
     async def deliver_pending(self, *, limit: int = 100) -> int:
         if not isinstance(limit, int) or limit < 1:

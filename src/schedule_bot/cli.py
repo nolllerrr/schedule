@@ -52,6 +52,10 @@ def build_parser() -> argparse.ArgumentParser:
     review_command = subparsers.add_parser("review-delivery-attempt", help="Record review without changing a delivery or its outcome")
     review_command.add_argument("attempt_id", type=int)
     review_command.add_argument("--reason", required=True)
+    widget_command = subparsers.add_parser(
+        "widget-campaign", help="Preview or activate the one-time iPhone widget announcement",
+    )
+    widget_command.add_argument("--apply", action="store_true", help="Activate and queue the campaign")
     subparsers.add_parser("doctor", help="Check the website and Telegram API")
     subparsers.add_parser("backup", help="Create a verified database backup")
     subparsers.add_parser("run", help="Run the Telegram bot")
@@ -168,6 +172,21 @@ def main() -> None:
     elif arguments.command == "review-delivery-attempt":
         reviewed = review_attempt(_prepare_repository(settings), arguments.attempt_id, arguments.reason)
         print(f"attempt reviewed: {reviewed}")
+    elif arguments.command == "widget-campaign":
+        if arguments.apply and not settings.widget_guide_url:
+            raise SystemExit("Set WIDGET_GUIDE_URL before activating the widget campaign.")
+        repository = _prepare_repository(settings)
+        if not arguments.apply:
+            print(f"students eligible for the widget announcement: {repository.widget_campaign_count()}")
+            return
+        queued = 0
+        batch_size = 500
+        while True:
+            added = repository.queue_widget_campaign(limit=batch_size)
+            queued += added
+            if added < batch_size:
+                break
+        print(f"widget campaign active; reminders queued: {queued}")
     elif arguments.command == "import-file":
         repository = _prepare_repository(settings, notification_timezone=settings.timezone)
         updater = ScheduleUpdater(

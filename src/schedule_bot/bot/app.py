@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import re
 import secrets
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
@@ -14,7 +15,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.base import BaseSession
 from aiogram.enums import ChatType, ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -26,6 +27,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
+    LinkPreviewOptions,
     Message,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
@@ -60,7 +62,7 @@ from schedule_bot.diagnostics import safe_update_diagnostic
 from schedule_bot.downloader import ScheduleDownloadError, ScheduleDownloader
 from schedule_bot.message_utils import answer_in_chunks
 from schedule_bot.maintenance import backup_before_migration, create_database_backup, cleanup_technical_data
-from schedule_bot.notifier import ScheduleNotifier
+from schedule_bot.notifier import ScheduleNotifier, _destination_lock
 from schedule_bot.outage import ScheduleOutageTracker
 from schedule_bot.parser import ExcelScheduleParser
 from schedule_bot.pinning import sync_schedule_pins
@@ -71,6 +73,7 @@ from schedule_bot.async_repository import repository_async
 from schedule_bot.freshness import with_freshness
 from schedule_bot.services import ScheduleUpdater
 from schedule_bot.schedule_selection import current_schedule
+from schedule_bot.widget_reminders import WIDGET_CALLBACK_PREFIX, widget_keyboard, widget_message
 
 
 logger = logging.getLogger(__name__)
@@ -175,6 +178,73 @@ async def start(
     )
 
 
+@router.message(Command("widget"))
+async def open_widget_guide(message: Message, settings: Settings) -> None:
+    if not settings.widget_guide_url:
+        await message.answer("Инструкция по установке виджета пока недоступна.")
+        return
+    await message.answer(
+        widget_message(settings.widget_guide_url),
+        parse_mode=ParseMode.HTML,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+@router.callback_query(F.data.startswith(f"{WIDGET_CALLBACK_PREFIX}:"))
+async def widget_choice(callback: CallbackQuery, repository: ScheduleRepository) -> None:
+    message = callback.message
+    user_id = callback.from_user.id
+    parts = (callback.data or "").split(":")
+    if (
+        len(parts) != 5
+        or parts[:2] != [WIDGET_CALLBACK_PREFIX, str(user_id)]
+        or not parts[2].isascii()
+        or not parts[2].isdecimal()
+        or len(parts[2]) > 9
+        or parts[3] not in {"installed", "dismissed", "undo"}
+        or re.fullmatch(r"[A-Za-z0-9_-]{16}", parts[4]) is None
+        or not isinstance(message, Message)
+        or message.date.timestamp() <= 0
+        or message.message_id <= 0
+        or message.chat.type != ChatType.PRIVATE
+        or message.chat.id != user_id
+        or message.from_user is None
+        or callback.bot is None
+        or message.from_user.id != callback.bot.id
+    ):
+        await callback.answer("Кнопка недоступна.", show_alert=True)
+        return
+    revision = int(parts[2])
+    action = cast(Literal["installed", "dismissed", "undo"], parts[3])
+    callback_token = parts[4]
+    async with _destination_lock(repository, "user", user_id):
+        state = await repository_async(repository).apply_widget_choice(
+            user_id, message_id=message.message_id, callback_token=callback_token,
+            revision=revision, action=action,
+        )
+        if state is None:
+            await callback.answer("Кнопка недоступна.", show_alert=True)
+            return
+        choice, current_revision = state
+        reply = "Кнопки обновлены."
+        if choice is not None:
+            reply = "Напоминания о виджете выключены."
+        elif action == "undo":
+            reply = "Выбор отменён."
+        try:
+            await message.edit_reply_markup(
+                reply_markup=widget_keyboard(user_id, callback_token, choice, current_revision),
+            )
+        except TelegramAPIError as error:
+            if not (
+                isinstance(error, TelegramBadRequest)
+                and "message is not modified" in str(error).casefold()
+            ):
+                logger.warning("Widget reminder buttons update failed (%s)", type(error).__name__)
+                reply = "Выбор сохранён. Нажмите кнопку ещё раз, чтобы обновить её."
+    await callback.answer(reply)
+
+
 @router.callback_query(F.data == "role:student")
 async def choose_student_group(
     callback: CallbackQuery, repository: ScheduleRepository, state: FSMContext
@@ -215,9 +285,11 @@ async def save_student_group(
             show_alert=True,
         )
         return
-    await repository_async(repository).save_profile(
-        callback.from_user.id, role="student", target=group
-    )
+    async with _destination_lock(repository, "user", callback.from_user.id):
+        await repository_async(repository).save_profile(
+            callback.from_user.id, role="student", target=group,
+            enqueue_widget=bool(getattr(settings, "widget_guide_url", None)),
+        )
     await analytics.track(
         "profile_configured",
         actor_id=callback.from_user.id,
@@ -275,9 +347,10 @@ async def save_teacher(
     except ValueError:
         await callback.answer("Список устарел. Запустите выбор ещё раз.", show_alert=True)
         return
-    await repository_async(repository).save_profile(
-        callback.from_user.id, role="teacher", target=teacher
-    )
+    async with _destination_lock(repository, "user", callback.from_user.id):
+        await repository_async(repository).save_profile(
+            callback.from_user.id, role="teacher", target=teacher
+        )
     await analytics.track(
         "profile_configured",
         actor_id=callback.from_user.id,
@@ -757,12 +830,16 @@ async def toggle_notifications(
     repository: ScheduleRepository,
     analytics: UsageAnalytics,
 ) -> None:
-    profile = await repository_async(repository).get_profile(message.from_user.id)
+    user_id = message.from_user.id
+    async with _destination_lock(repository, "user", user_id):
+        profiles = repository_async(repository)
+        profile = await profiles.get_profile(user_id)
+        if profile is not None:
+            enabled = not bool(profile["notifications"])
+            await profiles.set_notifications(user_id, enabled)
     if profile is None:
         await message.answer("Сначала выберите профиль командой /start.")
         return
-    enabled = not bool(profile["notifications"])
-    await repository_async(repository).set_notifications(message.from_user.id, enabled)
     answer = "включены" if enabled else "выключены"
     await message.answer(
         f"Уведомления {answer}.", reply_markup=main_keyboard(enabled)
@@ -789,14 +866,15 @@ async def privacy(message: Message, settings: Settings) -> None:
     await message.answer(
         "<b>Какие данные хранит бот</b>\n\n"
         "Для работы: Telegram ID, выбранную группу или преподавателя и настройку "
-        "уведомлений. Для группового чата: его ID, название, настройки и ID "
+        "уведомлений. Для напоминания о виджете: статус доставки, ID сообщения и ваш выбор. "
+        "Для группового чата: его ID, название, настройки и ID "
         "администратора, выполнившего настройку. Для улучшения сервиса: "
         "обезличенные события использования, "
         "тип запрошенного расписания, наличие результата и технические ошибки.\n\n"
         "Тексты обращений об ошибках и ответов администраторов сохраняются для обработки "
         "обратной связи. Контексты карточек хранятся 7 дней, черновики — 24 часа, "
         "закрытые обращения — 90 дней; открытые хранятся до закрытия или /delete_me. "
-        "/delete_me удаляет обращения, ответы и задания доставки. Уже отправленные "
+        "/delete_me удаляет обращения, ответы, задания доставки и данные о напоминании. Уже отправленные "
         "сообщения администраторам в Telegram автоматически не удаляются.\n\n"
         "Бот не сохраняет остальные тексты сообщений, username, имя, IP-адрес, устройство "
         "или список участников групп. Подробные события удаляются через "
@@ -815,6 +893,8 @@ async def private_help(message: Message, settings: Settings) -> None:
         "/privacy — узнать, какие данные хранит бот",
         "/delete_me — удалить личные данные",
     ]
+    if getattr(settings, "widget_guide_url", None):
+        lines.append("/widget — открыть инструкцию для виджета на iPhone")
     if message.from_user and message.from_user.id in settings.admin_telegram_ids:
         lines.extend(
             [
@@ -1206,6 +1286,7 @@ async def run_bot(settings: Settings) -> None:
             repository,
             settings.admin_telegram_ids,
             analytics=analytics,
+            widget_guide_url=settings.widget_guide_url,
         )
         outage_tracker = ScheduleOutageTracker(
             repository,
