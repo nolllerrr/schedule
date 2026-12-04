@@ -89,17 +89,23 @@ class ProfileSetup(StatesGroup):
     choosing_teacher = State()
 
 
-async def configure_commands(bot: Bot) -> None:
-    await bot.set_my_commands(
+async def configure_commands(bot: Bot, *, widget_guide_url: str | None = None) -> None:
+    private_commands = [
+        BotCommand(command="start", description="Выбрать профиль"),
+        BotCommand(command="menu", description="Открыть расписание"),
+    ]
+    if widget_guide_url:
+        private_commands.append(
+            BotCommand(command="widget", description="Установить виджет на iPhone")
+        )
+    private_commands.extend(
         [
-            BotCommand(command="start", description="Выбрать профиль"),
-            BotCommand(command="menu", description="Открыть расписание"),
             BotCommand(command="help", description="Помощь по командам"),
             BotCommand(command="privacy", description="Какие данные хранит бот"),
             BotCommand(command="delete_me", description="Удалить мои данные"),
-        ],
-        scope=BotCommandScopeAllPrivateChats(),
+        ]
     )
+    await bot.set_my_commands(private_commands, scope=BotCommandScopeAllPrivateChats())
     await bot.set_my_commands(
         [
             BotCommand(command="menu", description="Открыть расписание"),
@@ -1432,7 +1438,7 @@ async def run_bot(settings: Settings) -> None:
         while True:
             try:
                 if not commands_configured:
-                    await configure_commands(bot)
+                    await configure_commands(bot, widget_guide_url=settings.widget_guide_url)
                     commands_configured = True
                 polling_active[0] = True
                 await dispatcher.start_polling(

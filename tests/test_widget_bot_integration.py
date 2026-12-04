@@ -7,8 +7,8 @@ import pytest
 from aiogram import Bot, Dispatcher, Router
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramNetworkError
-from aiogram.methods import AnswerCallbackQuery, EditMessageReplyMarkup, EditMessageText, SendMessage
-from aiogram.types import Message, Update
+from aiogram.methods import AnswerCallbackQuery, EditMessageReplyMarkup, EditMessageText, SendMessage, SetMyCommands
+from aiogram.types import BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, Message, Update
 
 from schedule_bot.bot import app
 from schedule_bot.domain import Lesson, ParsedSchedule
@@ -104,6 +104,25 @@ def callbacks(markup) -> set[str]:
 
 def callback_data(token: str, revision: int, action: str) -> str:
     return f"widget:{USER}:{revision}:{action}:{token}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guide_url, widget_commands", [(None, []), (GUIDE_URL, ["widget"])])
+async def test_widget_is_registered_only_in_private_command_menu_with_guide(guide_url, widget_commands):
+    session = AsyncMock(return_value=True)
+    bot = Bot("123456:synthetic-test-token", session=session)
+
+    await app.configure_commands(bot, widget_guide_url=guide_url)
+
+    private_menu, group_menu = [call.args[1] for call in session.await_args_list]
+    assert isinstance(private_menu, SetMyCommands)
+    assert isinstance(private_menu.scope, BotCommandScopeAllPrivateChats)
+    assert [command.command for command in private_menu.commands] == [
+        "start", "menu", *widget_commands, "help", "privacy", "delete_me",
+    ]
+    assert isinstance(group_menu, SetMyCommands)
+    assert isinstance(group_menu.scope, BotCommandScopeAllGroupChats)
+    assert [command.command for command in group_menu.commands] == ["menu", "setup", "help"]
 
 
 @pytest.mark.asyncio
