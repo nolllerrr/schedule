@@ -17,6 +17,7 @@ def test_example_environment_does_not_contain_secrets() -> None:
     assert values["SCHEDULE_HTTP_MAX_ATTEMPTS"] == "4"
     assert values["SCHEDULE_HTTP_RETRY_MAX_DELAY"] == "15"
     assert values["SCHEDULE_OUTAGE_FAILURE_THRESHOLD"] == "3"
+    assert values["WIDGET_GUIDE_URL"] == ""
 
 
 @pytest.fixture
@@ -29,6 +30,7 @@ def clean_settings_env(monkeypatch) -> None:
         "TELEGRAM_MAX_CONCURRENT_UPDATES",
         "FSM_STATE_TTL_SECONDS",
         "FSM_MAX_RECORDS",
+        "WIDGET_GUIDE_URL",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -41,6 +43,36 @@ def test_schedule_resilience_defaults_are_backward_compatible(clean_settings_env
     assert settings.telegram_max_concurrent_updates == 32
     assert settings.fsm_state_ttl_seconds == 1800
     assert settings.fsm_max_records == 5000
+    assert settings.widget_guide_url is None
+
+
+def test_widget_guide_url_accepts_https_with_port_and_path(clean_settings_env, monkeypatch):
+    url = "https://schedule.example.test:8443/widget?lang=ru&source=bot"
+    monkeypatch.setenv("WIDGET_GUIDE_URL", url)
+
+    settings = config.Settings.from_env(require_bot_token=False)
+
+    assert settings.widget_guide_url == url
+    assert url not in repr(settings)
+
+
+@pytest.mark.parametrize("url", [
+    "file:///widget.html",
+    "http://schedule.example.test/widget",
+    "https:///widget",
+    "https://schedule.example.test:invalid/widget",
+    "https://schedule.example.test:0/widget",
+    "https://private-secret@schedule.example.test/widget",
+    "https://schedule.example.test/invalid guide",
+    "https://schedule.example.test\\other.example.test/widget",
+])
+def test_invalid_widget_guide_url_is_rejected_without_echo(clean_settings_env, monkeypatch, url):
+    monkeypatch.setenv("WIDGET_GUIDE_URL", url)
+
+    with pytest.raises(ValueError, match="WIDGET_GUIDE_URL") as exc:
+        config.Settings.from_env(require_bot_token=False)
+
+    assert url not in str(exc.value)
 
 
 def test_schedule_resilience_settings_from_env(clean_settings_env, monkeypatch):

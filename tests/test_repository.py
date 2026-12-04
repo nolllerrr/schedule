@@ -25,7 +25,7 @@ def test_initialize_creates_latest_schema_and_is_idempotent(tmp_path: Path) -> N
             )
         }
 
-    assert version == ScheduleRepository.SCHEMA_VERSION == 12
+    assert version == ScheduleRepository.SCHEMA_VERSION == 13
     assert journal_mode == "wal"
     assert {
         "user_profiles",
@@ -33,6 +33,8 @@ def test_initialize_creates_latest_schema_and_is_idempotent(tmp_path: Path) -> N
         "usage_events",
         "notification_outbox",
         "quarantined_imports",
+        "widget_campaign_activation",
+        "widget_reminders",
     } <= tables
 
 

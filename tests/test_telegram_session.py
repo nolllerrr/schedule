@@ -7,6 +7,7 @@ from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import SendMessage
 
 from schedule_bot.bot.session import TelegramNetworkRetry, create_telegram_session
+from schedule_bot.widget_reminders import widget_send_once
 
 
 def test_telegram_session_forces_ipv4() -> None:
@@ -24,6 +25,28 @@ def test_telegram_session_forces_ipv4() -> None:
 
 def network_error(method: SendMessage) -> TelegramNetworkError:
     return TelegramNetworkError(method=method, message="connection lost")
+
+
+@pytest.mark.asyncio
+async def test_widget_send_does_not_retry_ambiguous_network_errors(monkeypatch) -> None:
+    sleep = AsyncMock()
+    monkeypatch.setattr("schedule_bot.bot.session.asyncio.sleep", sleep)
+    bot = SimpleNamespace(session=SimpleNamespace(close=AsyncMock()))
+    method = SendMessage(chat_id=123, text="widget")
+    request = AsyncMock(side_effect=[network_error(method), "result"])
+    middleware = TelegramNetworkRetry(5)
+
+    with widget_send_once(), pytest.raises(TelegramNetworkError):
+        await middleware(request, bot, method)
+
+    request.assert_awaited_once_with(bot, method)
+    bot.session.close.assert_not_awaited()
+    sleep.assert_not_awaited()
+
+    request.reset_mock(side_effect=True)
+    request.side_effect = [network_error(method), "result"]
+    assert await middleware(request, bot, method) == "result"
+    assert request.await_count == 2
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from ipaddress import ip_address
 from pathlib import Path
 from typing import TypeVar
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
@@ -118,6 +119,7 @@ class Settings:
     grok_timeout_seconds: float = 30.0
     grok_reaction_chat_types: tuple[str, ...] = ("group", "supergroup")
     grok_reaction_chat_ids: tuple[int, ...] = ()
+    widget_guide_url: str | None = field(default=None, repr=False)
 
     def resolve_analytics_salt(self) -> str:
         """Resolve the runtime key without changing it when BOT_TOKEN rotates.
@@ -158,6 +160,24 @@ class Settings:
         return read_key()
 
     def __post_init__(self) -> None:
+        if self.widget_guide_url is not None:
+            try:
+                guide_url = urlsplit(self.widget_guide_url)
+                valid_guide = (
+                    guide_url.scheme == "https"
+                    and bool(guide_url.hostname)
+                    and guide_url.username is None
+                    and guide_url.password is None
+                    and guide_url.port != 0
+                    and not any(
+                        char.isspace() or ord(char) < 32 or char in "\\<>"
+                        for char in self.widget_guide_url
+                    )
+                )
+            except ValueError:
+                valid_guide = False
+            if not valid_guide:
+                raise ValueError("WIDGET_GUIDE_URL must be an absolute HTTPS URL without credentials")
         if len(self.grok_reaction_chat_ids) > 64:
             raise ValueError("GROK_REACTION_CHAT_IDS supports at most 64 chats")
         if any(type(chat_id) is not int or chat_id >= 0 for chat_id in self.grok_reaction_chat_ids):
@@ -233,6 +253,7 @@ class Settings:
                 "SCHEDULE_PAGE_URL", "https://ptgh.onego.ru/9006/"
             ),
             schedule_proxy_url=os.getenv("SCHEDULE_PROXY_URL", "").strip() or None,
+            widget_guide_url=os.getenv("WIDGET_GUIDE_URL", "").strip() or None,
             telegram_max_concurrent_updates=_number_from_env("TELEGRAM_MAX_CONCURRENT_UPDATES", "32", int),
             fsm_state_ttl_seconds=_number_from_env("FSM_STATE_TTL_SECONDS", "1800", int),
             fsm_max_records=_number_from_env("FSM_MAX_RECORDS", "5000", int),

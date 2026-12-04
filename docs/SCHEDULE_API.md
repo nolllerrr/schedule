@@ -220,3 +220,17 @@ image=$(python3 -c 'import json; print(json.load(open(".current-release.json"))[
 SCHEDULE_BOT_IMAGE="$image" docker compose -p schedule-bot --project-directory "$PWD" \
   -f "$compose_file" --profile api up --no-build --no-deps --wait api
 ```
+
+### Страница установки виджета
+
+Скопируйте [`widget-install.html`](widget-install.html) на хост. В блоке HTTPS-сервера добавьте точный маршрут к этому файлу:
+
+```nginx
+location = /widget {
+    alias /var/www/schedule/widget-install.html;
+    default_type text/html;
+    charset utf-8;
+}
+```
+
+Используйте путь, доступный для чтения Nginx. Проверьте конфигурацию и откройте страницу по HTTPS. В `WIDGET_GUIDE_URL` укажите полный адрес страницы, например `https://schedule.example.org/widget`. Сам виджет загружает расписание по адресу API, указанному внутри HTML. Если переносите API на другой хост, обновите оба адреса в инструкции.
