@@ -1,11 +1,13 @@
 // Variables used by Scriptable.
 // icon-color: blue; icon-glyph: calendar;
 
-const SCRIPT_VERSION = "1.0.3";
+const SCRIPT_VERSION = "1.0.4";
 const SCHEDULE_CHECK_ACTION = "check-schedule";
+const UPDATE_LINK_PARAMETER = "scheduleWidgetUpdate";
 const UPDATE_REPO = "nolllerrr/schedule";
 const UPDATE_ASSET = "schedule-widget.js";
 const UPDATE_INDEX = `https://api.github.com/repos/${UPDATE_REPO}/releases?per_page=30`;
+const UPDATE_CACHE_KEY = [UPDATE_INDEX];
 const MAX_UPDATE_BYTES = 256_000;
 const BACKUP_SUFFIX = " (резервная копия).js";
 const MINUTE = 60_000;
@@ -753,14 +755,14 @@ function compareVersions(left, right) {
   return 0;
 }
 
-function latestWidgetRelease(releases) {
+function latestWidgetRelease(releases, minimumVersion = parseVersion(SCRIPT_VERSION)) {
   if (!Array.isArray(releases)) throw new Error("GitHub вернул неверный список выпусков.");
-  const current = parseVersion(SCRIPT_VERSION);
   let latest;
   for (const release of releases) {
     const version = typeof release?.tag_name === "string" && release.tag_name.startsWith("scriptable-v") ? release.tag_name.slice(12) : "";
     const parts = parseVersion(version);
-    if (release?.draft !== false || release.prerelease !== false || !parts || compareVersions(parts, latest?.parts || current) <= 0) continue;
+    const minimum = latest?.parts ?? minimumVersion;
+    if (release?.draft !== false || release.prerelease !== false || !parts || minimum && compareVersions(parts, minimum) <= 0) continue;
     latest = { release, version, parts };
   }
   if (!latest) return null;
@@ -830,10 +832,10 @@ function assetHost(url) {
   return typeof url === "string" && /^https:\/\/(?:release-assets|objects)\.githubusercontent\.com\//.test(url);
 }
 
-async function githubUpdateRequest(url, asset = false) {
+async function githubUpdateRequest(url, { asset = false, timeout = 10 } = {}) {
   const request = new Request(url);
   request.headers = { Accept: asset ? "application/octet-stream" : "application/vnd.github+json" };
-  request.timeoutInterval = 10;
+  request.timeoutInterval = timeout;
   request.onRedirect = destination => asset && assetHost(destination.url) ? destination : null;
   let result;
   try {
@@ -846,6 +848,42 @@ async function githubUpdateRequest(url, asset = false) {
     throw new Error("GitHub не смог отдать обновление. Попробуйте позже.");
   }
   return result;
+}
+
+async function fetchWidgetReleases(timeout) {
+  return responseJson(await githubUpdateRequest(UPDATE_INDEX, { timeout }));
+}
+
+function saveWidgetUpdate(cache, now, update) {
+  cache.set(UPDATE_CACHE_KEY, { data: { version: update?.version ?? null }, checkedAt: now,
+    etag: null, retryAt: 0, issue: null }, now);
+}
+
+function isWidgetUpdateAvailable(version) {
+  const parts = parseVersion(version);
+  return parts !== null && compareVersions(parts, parseVersion(SCRIPT_VERSION)) > 0;
+}
+
+async function hasWidgetUpdate(cache, now) {
+  const saved = cache.get(UPDATE_CACHE_KEY, data => data?.version === null || parseVersion(data?.version) !== null, now);
+  if (!saved || (saved.retryAt <= now && now - saved.checkedAt >= DAY)) {
+    // Mark the next check before contacting GitHub so other widgets can share it.
+    cache.set(UPDATE_CACHE_KEY, { data: saved?.data ?? null, checkedAt: saved?.checkedAt ?? 0,
+      etag: null, retryAt: now + DAY, issue: "api" }, now);
+    try {
+      const update = latestWidgetRelease(await fetchWidgetReleases(3), null);
+      saveWidgetUpdate(cache, now, update);
+      return isWidgetUpdateAvailable(update?.version);
+    } catch {
+      // A GitHub failure should only affect the update hint.
+    }
+  }
+  return isWidgetUpdateAvailable(saved?.data?.version);
+}
+
+function widgetUpdateLink() {
+  const script = URLScheme.forRunningScript();
+  return `${script}${script.includes("?") ? "&" : "?"}${UPDATE_LINK_PARAMETER}=1`;
 }
 
 function installedVersion(source) {
@@ -900,16 +938,24 @@ function installWidgetUpdate(files, path, data, update) {
   throw new Error("Не удалось заменить файл. Предыдущий код сохранён в резервной копии.");
 }
 
-async function checkWidgetUpdate(local, path) {
+async function checkWidgetUpdate(local, path, cache) {
   try {
-    const releases = responseJson(await githubUpdateRequest(UPDATE_INDEX));
+    const releases = await fetchWidgetReleases();
     const update = latestWidgetRelease(releases);
-    if (!update) return await tell("Обновлений нет", `Установлена версия ${SCRIPT_VERSION}.`);
+    if (!update) {
+      try {
+        saveWidgetUpdate(cache, Date.now(), latestWidgetRelease(releases, null));
+      } catch {
+        // The interactive check already established there are no newer releases.
+      }
+      return await tell("Обновлений нет", `Установлена версия ${SCRIPT_VERSION}.`);
+    }
+    saveWidgetUpdate(cache, Date.now(), update);
     const files = scriptStorage(local, path);
     if (!files) return await tell("Откройте основной скрипт", "Запустите установленный скрипт расписания из библиотеки Scriptable.");
     const description = [`Установлена версия ${SCRIPT_VERSION}.`, update.notes].filter(Boolean).join("\n\n");
     if (await optionsAlert(`Доступна версия ${update.version}`, description, ["Установить"]) !== 0) return;
-    const data = await githubUpdateRequest(update.url, true);
+    const data = await githubUpdateRequest(update.url, { asset: true });
     installWidgetUpdate(files, path, data, update);
     await tell("Скрипт обновлён", `Версия ${update.version} установлена. Запустите скрипт ещё раз. Настройки виджета сохранены.`);
   } catch (error) {
@@ -996,6 +1042,7 @@ async function runScriptable() {
   const files = FileManager.local();
   const folder = files.joinPath(files.documentsDirectory(), "schedule-ios-widget");
   const cache = makeCache(files, files.joinPath(folder, "cache-v1"));
+  const updateCache = makeCache(files, files.joinPath(folder, "update-v1"));
   const saved = localSettings(files, folder);
   try {
     if (config.runsInWidget) {
@@ -1009,14 +1056,20 @@ async function runScriptable() {
       }
       if (!settings.apiBase || !settings.group) issue ||= "setup";
       const force = family === "large" && args.widgetAction?.id === SCHEDULE_CHECK_ACTION;
-      const schedule = issue ? { settings } : await loadSchedule({ family, settings, cache, request: scriptableRequest, now: Date.now(), force });
+      const now = Date.now();
+      const [schedule, updateAvailable] = await Promise.all([
+        issue ? { settings } : loadSchedule({ family, settings, cache, request: scriptableRequest, now, force }),
+        !issue && (family === "medium" || family === "large") ? hasWidgetUpdate(updateCache, now) : false,
+      ]);
       const model = buildViewModel({ family, ...schedule, now: Date.now(), issue, height: scriptableWidgetHeight(family) });
-      const widget = renderWidget(model, settings, { checkSchedule: !issue });
+      const widget = renderWidget(model, settings, { checkSchedule: !issue, updateUrl: updateAvailable ? widgetUpdateLink() : "" });
       if (issue || !settings.telegramUrl) widget.url = URLScheme.forRunningScript();
       Script.setWidget(widget);
       return;
     }
 
+    const scriptPath = typeof module === "undefined" ? null : module.filename;
+    if (args.queryParameters?.[UPDATE_LINK_PARAMETER] === "1") return await checkWidgetUpdate(files, scriptPath, updateCache);
     const action = await optionsAlert(`Расписание · ${SCRIPT_VERSION}`, saved.group ? `Учебная группа ${saved.group}` : "Виджет ещё не настроен.",
       ["Настроить", "Проверить расписание", "Проверить обновление"]);
     if (action === 0) return await configure(saved, cache, files, folder);
@@ -1027,7 +1080,7 @@ async function runScriptable() {
       const schedule = await loadSchedule({ family, settings: saved, cache, request: scriptableRequest, now: Date.now(), force: true });
       return await showPreview(buildViewModel({ family, ...schedule, now: Date.now(), height: scriptableWidgetHeight(family) }), schedule.settings);
     }
-    if (action === 2) return await checkWidgetUpdate(files, typeof module === "undefined" ? null : module.filename);
+    if (action === 2) return await checkWidgetUpdate(files, scriptPath, updateCache);
   } finally {
     Script.complete();
   }
@@ -1169,11 +1222,11 @@ function widgetDetailedLesson(parent, lesson, colors) {
   row.addSpacer(null);
 }
 
-function widgetFooter(widget, model, colors, { height = 0, trailing = "", compact = false, checkSchedule = false } = {}) {
+function widgetFooter(widget, model, colors, { height = 0, trailing = "", compact = false, checkSchedule = false, updateUrl = "" } = {}) {
   const warning = model.issueShortLabel || model.sourceShortLabel;
   const status = compact ? warning : model.freshnessLabel;
   const updated = compact && warning ? model.updatedLabel.replace(/^Проверено\s+/u, "") : model.updatedLabel;
-  if (!status && !updated && !trailing) return;
+  if (!status && !updated && !trailing && !updateUrl) return;
   widget.addSpacer(null);
   const footer = widgetHorizontal(widget, 4, height);
   if (status) {
@@ -1191,11 +1244,13 @@ function widgetFooter(widget, model, colors, { height = 0, trailing = "", compac
     button.setAction(label, { id: SCHEDULE_CHECK_ACTION });
     footer.addSpacer(null);
   }
-  if (updated) {
+  if (updateUrl) {
+    widgetText(footer, "↑ Обновить", Font.semiboldSystemFont(10), colors.accent).url = updateUrl;
+  } else if (updated) {
     widgetText(footer, updated, Font.regularSystemFont(9), colors.secondary);
   }
   if (trailing) {
-    if (updated) footer.addSpacer(null);
+    if (updated || updateUrl) footer.addSpacer(null);
     widgetText(footer, trailing, Font.semiboldSystemFont(10), colors.secondary);
   }
 }
@@ -1230,7 +1285,7 @@ function widgetSmall(widget, model, colors) {
   widgetFooter(widget, model, colors, { height: 12, compact: true });
 }
 
-function widgetMedium(widget, model, colors) {
+function widgetMedium(widget, model, colors, updateUrl) {
   const layout = MEDIUM_LAYOUT;
   widgetTitle(widget, model.title, widgetJoin(model.group, model.dateLabel), colors, layout.header, 20);
   widget.addSpacer(layout.headerGap);
@@ -1242,7 +1297,7 @@ function widgetMedium(widget, model, colors) {
   if (!model.rows.length && !model.hidden) widgetText(widget, model.stateLabel, Font.mediumSystemFont(13), colors.secondary, 2);
   widget.addSpacer(layout.footerGap);
   const trailing = widgetJoin(model.countLabel, model.hidden ? "Скрыто " + model.hidden : "");
-  widgetFooter(widget, model, colors, { height: layout.footer, trailing });
+  widgetFooter(widget, model, colors, { height: layout.footer, trailing, updateUrl });
 }
 
 function widgetLargeSection(widget, title, date, rows, hidden, empty, colors) {
@@ -1259,7 +1314,7 @@ function widgetLargeSection(widget, title, date, rows, hidden, empty, colors) {
   }
 }
 
-function widgetLarge(widget, model, colors, checkSchedule) {
+function widgetLarge(widget, model, colors, checkSchedule, updateUrl) {
   const layout = LARGE_LAYOUT;
   widgetTitle(widget, model.group || "Расписание", model.dateLabel, colors, layout.header, 18);
   if (model.statusLabel) {
@@ -1271,7 +1326,7 @@ function widgetLarge(widget, model, colors, checkSchedule) {
     widgetLargeSection(widget, "Завтра", model.tomorrowDateLabel, model.tomorrowRows, model.tomorrowHidden, model.tomorrowMessage, colors);
   }
   widget.addSpacer(layout.footerGap);
-  widgetFooter(widget, model, colors, { height: layout.footer, checkSchedule });
+  widgetFooter(widget, model, colors, { height: layout.footer, checkSchedule, updateUrl });
 }
 
 function widgetAccessory(widget, model) {
@@ -1313,7 +1368,7 @@ function widgetAccessory(widget, model) {
   widget.addSpacer(null);
 }
 
-function renderWidget(model, settings, { checkSchedule = false } = {}) {
+function renderWidget(model, settings, { checkSchedule = false, updateUrl = "" } = {}) {
   const widget = new ListWidget();
   if (settings.telegramUrl) widget.url = settings.telegramUrl;
   if (model.refreshAt) widget.refreshAfterDate = model.refreshAt;
@@ -1328,10 +1383,10 @@ function renderWidget(model, settings, { checkSchedule = false } = {}) {
     widgetSmall(widget, model, colors);
   } else if (model.family === "medium") {
     widget.setPadding(MEDIUM_LAYOUT.padding, 12, MEDIUM_LAYOUT.padding, 12);
-    widgetMedium(widget, model, colors);
+    widgetMedium(widget, model, colors, updateUrl);
   } else {
     widget.setPadding(LARGE_LAYOUT.padding, 14, LARGE_LAYOUT.padding, 14);
-    widgetLarge(widget, model, colors, checkSchedule);
+    widgetLarge(widget, model, colors, checkSchedule, updateUrl);
   }
   return widget;
 }

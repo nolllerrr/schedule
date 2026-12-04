@@ -966,10 +966,11 @@ function configuredFiles(settings = SETTINGS) {
 }
 
 async function runNative({
-  selections = [], textInputs = [], runsInWidget = false, widgetFamily = "small", widgetParameter, widgetAction, request,
+  selections = [], textInputs = [], runsInWidget = false, widgetFamily = "small", widgetParameter, widgetAction,
+  queryParameters, request, updateRequest, runUrl = "scriptable:///run",
   files = new MemoryFileManager(), cloudFiles, filename, now = TIME, source = widgetSource,
 } = {}) {
-  const state = { requests: 0, completed: 0, alerts: [] };
+  const state = { requests: 0, updateRequests: 0, completed: 0, alerts: [] };
   files.documentsDirectory = () => "/documents";
   class ListWidget extends NativeStack {}
   for (const method of PREVIEW_METHODS) {
@@ -1001,15 +1002,18 @@ async function runNative({
     ListWidget, Color: NativeColor, Font, Size,
     Request: class {
       constructor(address) {
-        state.requests += 1;
-        this.address = address;
+        this.address = new URL(address);
+        this.backgroundUpdate = runsInWidget && this.address.hostname === "api.github.com";
+        if (this.backgroundUpdate) state.updateRequests += 1;
+        else state.requests += 1;
       }
       async loadString() {
-        assert.ok(request, "Unexpected HTTP request");
-        const result = await request(new URL(this.address), this.headers);
+        const handler = this.backgroundUpdate ? updateRequest || (() => response(200, [])) : request;
+        assert.ok(handler, "Unexpected HTTP request");
+        const result = await handler(this.address, this.headers);
         const destination = result.redirect && this.onRedirect?.({ url: result.redirect });
         this.response = { statusCode: result.redirect && !destination ? 302 : result.status, headers: result.headers,
-          url: destination?.url || this.address };
+          url: destination?.url || this.address.href };
         return result.body;
       }
       async load() { return new MemoryData(await this.loadString()); }
@@ -1025,8 +1029,8 @@ async function runNative({
       async present() { this.rows.at(-1).onSelect(); }
     },
     UITableRow: class { addText() {} },
-    URLScheme: { forRunningScript: () => "scriptable:///run" },
-    args: { widgetParameter, widgetAction },
+    URLScheme: { forRunningScript: () => runUrl },
+    args: { widgetParameter, widgetAction, queryParameters },
     config: { runsInWidget, widgetFamily },
     module: { filename },
   });
@@ -1063,6 +1067,95 @@ function updateFixture() {
     size: Buffer.byteLength(code), digest: `sha256:${createHash("sha256").update(code).digest("hex")}` };
   return { version, url, code, release: { tag_name: tag, body: "Проверка обновления", draft: false, prerelease: false, assets: [asset] } };
 }
+
+function requestNoticeSchedule(url) {
+  const date = url.searchParams.get("date");
+  return response(200, date === DATE ? fixture.denseMonday : dayWithLessons(date, []));
+}
+
+test("Medium and Large share a daily update hint and preserve their normal widget action", async () => {
+  const { release, code } = updateFixture();
+  const telegramUrl = "https://t.me/DemoScheduleBot";
+  const files = configuredFiles({ ...SETTINGS, mode: "today", telegramUrl });
+  const runUrl = "scriptable:///run?scriptName=Schedule";
+  const options = { files, runsInWidget: true, runUrl, request: requestNoticeSchedule };
+  const medium = await runNative({ ...options, widgetFamily: "medium", updateRequest: async () => response(200, [release]) });
+  const large = await runNative({ ...options, widgetFamily: "large", now: TIME + MINUTE,
+    updateRequest: async () => assert.fail("A second GitHub check within a day") });
+
+  assert.equal(medium.updateRequests, 1);
+  assert.equal(large.updateRequests, 0);
+  for (const state of [medium, large]) {
+    const footer = flatten(state.widget.children.at(-1));
+    assert.equal(footer.find(node => node.text === "↑ Обновить")?.url, `${runUrl}&scheduleWidgetUpdate=1`);
+    assert.ok(!footer.some(node => node.text?.startsWith("Проверено")));
+    assert.ok(footer.some(node => node.text === "● Актуально"));
+    assert.equal(state.widget.url, telegramUrl);
+    assert.equal(state.alerts.length, 0);
+  }
+  assert.ok(flatten(large.widget).some(node => node.action?.id === "check-schedule"));
+
+  const upgraded = await runNative({ ...options, source: code, widgetFamily: "medium", now: TIME + 2 * MINUTE });
+  assert.equal(upgraded.updateRequests, 0);
+  assert.ok(flatten(upgraded.widget).some(node => node.text?.startsWith("Проверено")));
+
+  const cleanFiles = configuredFiles({ ...SETTINGS, mode: "today" });
+  const upToDate = await runNative({ ...options, files: cleanFiles, source: code, widgetFamily: "large",
+    updateRequest: async () => response(200, [release]) });
+  const olderCopy = await runNative({ ...options, files: cleanFiles, widgetFamily: "medium", now: TIME + MINUTE });
+  assert.equal(upToDate.updateRequests, 1);
+  assert.ok(!flatten(upToDate.widget).some(node => node.text === "↑ Обновить"));
+  assert.equal(olderCopy.updateRequests, 0);
+  assert.ok(flatten(olderCopy.widget).some(node => node.text === "↑ Обновить"));
+
+  const nextDay = await runNative({ ...options, widgetFamily: "medium", now: TIME + 24 * HOUR,
+    updateRequest: async () => response(200, []) });
+  assert.equal(nextDay.updateRequests, 1);
+  assert.ok(!flatten(nextDay.widget).some(node => node.text === "↑ Обновить"));
+});
+
+test("a failed automatic check leaves the schedule visible and waits a day before retrying", async () => {
+  const files = configuredFiles({ ...SETTINGS, mode: "today" });
+  const options = { files, runsInWidget: true, widgetFamily: "medium", request: requestNoticeSchedule };
+  const failed = await runNative({ ...options, updateRequest: async () => response(429) });
+  const repeated = await runNative({ ...options, now: TIME + MINUTE });
+  const next = await runNative({ ...options, now: TIME + 24 * HOUR,
+    updateRequest: async () => response(200, [updateFixture().release]) });
+
+  assert.equal(failed.updateRequests, 1);
+  assert.equal(repeated.updateRequests, 0);
+  assert.ok(flatten(failed.widget).some(node => node.text === "● Актуально"));
+  assert.ok(!flatten(failed.widget).some(node => node.text === "↑ Обновить"));
+  assert.equal(next.updateRequests, 1);
+  assert.ok(flatten(next.widget).some(node => node.text === "↑ Обновить"));
+});
+
+test("Small and Lock Screen widgets make no automatic update requests", async () => {
+  const files = configuredFiles({ ...SETTINGS, mode: "today" });
+  for (const widgetFamily of ["small", "accessoryRectangular", "accessoryCircular", "accessoryInline"]) {
+    const state = await runNative({ files, runsInWidget: true, widgetFamily, request: requestNoticeSchedule,
+      updateRequest: async () => response(200, [updateFixture().release]) });
+    assert.equal(state.updateRequests, 0);
+    assert.ok(!flatten(state.widget).some(node => node.text === "↑ Обновить"));
+  }
+});
+
+test("the update link opens a fresh installation prompt without going through the script menu", async () => {
+  const { release, version } = updateFixture();
+  const files = configuredFiles({ ...SETTINGS, mode: "today" });
+  const filename = "/documents/Расписание.js";
+  files.writeString(filename, widgetSource);
+  await runNative({ files, runsInWidget: true, widgetFamily: "medium", request: requestNoticeSchedule });
+
+  const state = await runNative({ files, filename, selections: [-1], now: TIME + MINUTE,
+    queryParameters: { scheduleWidgetUpdate: "1" }, request: async () => response(200, [release]) });
+  assert.equal(state.requests, 1);
+  assert.equal(state.completed, 1);
+  assert.equal(state.alerts.length, 1);
+  assert.equal(state.alerts[0].title, `Доступна версия ${version}`);
+  assert.deepEqual(state.alerts[0].actions, ["Установить"]);
+  assert.equal(files.readString(filename), widgetSource);
+});
 
 test("Scriptable SHA-256 agrees with Node for binary and Unicode assets", () => {
   for (const bytes of [Buffer.alloc(0), Buffer.from("abc"), Buffer.from("Расписание\r\n".repeat(80)), Buffer.from(widgetSource)]) {
