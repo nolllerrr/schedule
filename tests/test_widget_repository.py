@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from schedule_bot.maintenance import backup_before_migration
 from schedule_bot.repository import ScheduleRepository
 
 
@@ -53,6 +54,55 @@ def test_empty_launch_enables_persistent_onboarding_without_duplicates(repo: Sch
     assert restarted.get_profile(102)["notifications"] is False
     assert restarted.queue_widget_campaign() == 0
     assert restarted.pending_widget_deliveries(limit=10, now=NOW) == [100, 101]
+
+
+def test_campaign_activation_honors_an_existing_start_deadline(repo: ScheduleRepository) -> None:
+    repo.record_widget_start(100, started_at=NOW)
+    repo.save_profile(100, role="student", target="ИС-22", enqueue_widget=True)
+    assert repo.queue_widget_campaign() == 1
+    assert repo.begin_widget_delivery(100, now=NOW + timedelta(minutes=9)) is None
+    assert repo.pending_widget_deliveries(limit=10, now=NOW + timedelta(minutes=10)) == [100]
+
+
+def test_delete_user_data_removes_start_deadline_before_registration(repo: ScheduleRepository) -> None:
+    repo.record_widget_start(100, started_at=NOW)
+    assert repo.delete_user_data(100, "actor-key")
+    assert not repo.delete_user_data(100, "actor-key")
+    repo.queue_widget_campaign()
+    new_start = NOW + timedelta(minutes=30)
+    repo.record_widget_start(100, started_at=new_start)
+    repo.save_profile(100, role="student", target="ИС-22", enqueue_widget=True)
+    assert repo.pending_widget_deliveries(limit=10, now=new_start) == []
+    assert repo.pending_widget_deliveries(limit=10, now=new_start + timedelta(minutes=10)) == [100]
+
+
+def test_start_deadline_migration_preserves_existing_reminders_and_backup(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.db"
+    legacy = ScheduleRepository(path)
+    legacy.SCHEMA_VERSION = 13
+    legacy.save_profile(100, role="student", target="ИС-22")
+    legacy.save_profile(101, role="student", target="ИС-22")
+    retry_at = NOW + timedelta(minutes=30)
+    with legacy._connect() as connection:
+        connection.executemany(
+            "INSERT INTO widget_reminders(user_id, next_attempt_at, updated_at) VALUES (?, ?, ?)",
+            [(100, "", NOW.isoformat()), (101, retry_at.isoformat(), NOW.isoformat())],
+        )
+        connection.commit()
+    _, token = legacy.begin_widget_delivery(100, now=NOW)
+    assert legacy.finish_widget_delivery(100, status="sent", now=NOW, message_id=900)
+
+    repo = ScheduleRepository(path)
+    backup = backup_before_migration(repo, tmp_path / "backups", now=NOW)
+    assert backup is not None
+    repo.initialize()
+    assert repo.current_schema_version() == ScheduleRepository.SCHEMA_VERSION
+    assert ScheduleRepository(backup).current_schema_version() == 13
+    assert repo.pending_widget_deliveries(limit=10, now=NOW) == []
+    assert repo.pending_widget_deliveries(limit=10, now=retry_at) == [101]
+    assert repo.apply_widget_choice(
+        100, message_id=900, callback_token=token, revision=0, action="installed",
+    ) == ("installed", 1)
 
 
 def test_widget_onboarding_rolls_back_profile_if_queue_write_fails(repo: ScheduleRepository) -> None:

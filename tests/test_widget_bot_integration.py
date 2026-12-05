@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from itertools import count
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -130,7 +130,6 @@ async def test_widget_command_is_available_without_a_profile_and_in_private_only
     await interface.feed(text="/widget")
     sent, = interface.calls(SendMessage)
     assert sent.text == (
-        "<b>📱 А вы знали, что расписание можно добавить на экран iPhone?</b>\n\n"
         "Смотрите пары, время и аудитории вашей группы прямо на домашнем экране "
         "или экране блокировки.\n\n"
         f'<a href="{GUIDE_URL}">Как установить виджет</a>'
@@ -250,13 +249,14 @@ async def test_widget_choice_stays_saved_when_editing_keyboard_fails(interface):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("activated,guide_url,expected", [
-    (False, GUIDE_URL, []),
-    (True, None, []),
-    (True, GUIDE_URL, [USER]),
+@pytest.mark.parametrize("activated,guide_url,registration_minutes,expected", [
+    (False, GUIDE_URL, 2, []),
+    (True, None, 2, []),
+    (True, GUIDE_URL, 2, [USER]),
+    (True, GUIDE_URL, 12, [USER]),
 ])
-async def test_new_student_registration_queues_only_active_widget_campaign(
-    interface, activated, guide_url, expected,
+async def test_widget_onboarding_uses_first_start_and_waits_for_registration(
+    interface, activated, guide_url, registration_minutes, expected,
 ):
     repository = interface.repository
     day = date(2026, 12, 3)
@@ -267,10 +267,19 @@ async def test_new_student_registration_queues_only_active_widget_campaign(
     repository.import_schedule(ParsedSchedule("03.12.2026.xlsx", day, day, (day,), lessons), sha256="widget")
     if activated:
         assert repository.queue_widget_campaign() == 0
-    await interface.feed(data="group:ИС-22", guide_url=guide_url)
-    await interface.feed(data="group:ИС-23", guide_url=guide_url)
+    await interface.feed(text="/start", message_date=NOW, guide_url=guide_url)
+    await interface.feed(text="/start", message_date=NOW + timedelta(minutes=1), guide_url=guide_url)
+    deadline = NOW + timedelta(minutes=10)
+    registered_at = NOW + timedelta(minutes=registration_minutes)
+    send_at = max(deadline, registered_at)
+    assert repository.pending_widget_deliveries(limit=10, now=send_at) == []
+    await interface.feed(data="group:ИС-22", message_date=registered_at, guide_url=guide_url)
+    await interface.feed(data="group:ИС-23", message_date=registered_at, guide_url=guide_url)
     assert repository.get_profile(USER)["target"] == "ИС-23"
-    assert repository.pending_widget_deliveries(limit=10, now=NOW) == expected
+    restarted = ScheduleRepository(repository.database_path)
+    if registered_at < deadline:
+        assert restarted.pending_widget_deliveries(limit=10, now=deadline - timedelta(seconds=1)) == []
+    assert restarted.pending_widget_deliveries(limit=10, now=send_at) == expected
     menus = interface.calls(EditMessageText)
     assert len(menus) == 2
     assert all(

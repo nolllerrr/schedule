@@ -12,12 +12,18 @@ WIDGET_CALLBACK_PREFIX = "widget"
 _single_widget_send = ContextVar("single_widget_send", default=False)
 
 
-def widget_message(url: str) -> str:
+def widget_guide_message(url: str) -> str:
     return (
-        "<b>📱 А вы знали, что расписание можно добавить на экран iPhone?</b>\n\n"
         "Смотрите пары, время и аудитории вашей группы прямо на домашнем экране "
         "или экране блокировки.\n\n"
         f'<a href="{escape(url, quote=True)}">Как установить виджет</a>'
+    )
+
+
+def widget_message(url: str) -> str:
+    return (
+        "<b>📱 А вы знали, что расписание можно добавить на экран iPhone?</b>\n\n"
+        + widget_guide_message(url)
     )
 
 

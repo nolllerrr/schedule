@@ -73,7 +73,7 @@ from schedule_bot.async_repository import repository_async
 from schedule_bot.freshness import with_freshness
 from schedule_bot.services import ScheduleUpdater
 from schedule_bot.schedule_selection import current_schedule
-from schedule_bot.widget_reminders import WIDGET_CALLBACK_PREFIX, widget_keyboard, widget_message
+from schedule_bot.widget_reminders import WIDGET_CALLBACK_PREFIX, widget_guide_message, widget_keyboard
 
 
 logger = logging.getLogger(__name__)
@@ -171,9 +171,13 @@ async def start(
     message: Message,
     state: FSMContext,
     analytics: UsageAnalytics,
+    repository: ScheduleRepository,
 ) -> None:
     await state.clear()
     if message.from_user:
+        await repository_async(repository).record_widget_start(
+            message.from_user.id, started_at=message.date,
+        )
         await analytics.track(
             "bot_started",
             actor_id=message.from_user.id,
@@ -190,7 +194,7 @@ async def open_widget_guide(message: Message, settings: Settings) -> None:
         await message.answer("Инструкция по установке виджета пока недоступна.")
         return
     await message.answer(
-        widget_message(settings.widget_guide_url),
+        widget_guide_message(settings.widget_guide_url),
         parse_mode=ParseMode.HTML,
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
@@ -872,7 +876,8 @@ async def privacy(message: Message, settings: Settings) -> None:
     await message.answer(
         "<b>Какие данные хранит бот</b>\n\n"
         "Для работы: Telegram ID, выбранную группу или преподавателя и настройку "
-        "уведомлений. Для напоминания о виджете: статус доставки, ID сообщения и ваш выбор. "
+        "уведомлений. Для напоминания о виджете: срок отправки от первого /start, статус доставки, "
+        "ID сообщения и ваш выбор. "
         "Для группового чата: его ID, название, настройки и ID "
         "администратора, выполнившего настройку. Для улучшения сервиса: "
         "обезличенные события использования, "

@@ -57,7 +57,13 @@ async def test_widget_delivery_stays_pending_without_guide_then_binds_message(qu
     worker = notifier(queued)
     assert await worker.deliver_widget_pending() == 1
     call = worker.bot.send_message.await_args
-    assert call.args[0] == USER_ID and GUIDE_URL in call.args[1]
+    assert call.args[0] == USER_ID
+    assert call.args[1] == (
+        "<b>📱 А вы знали, что расписание можно добавить на экран iPhone?</b>\n\n"
+        "Смотрите пары, время и аудитории вашей группы прямо на домашнем экране "
+        "или экране блокировки.\n\n"
+        f'<a href="{GUIDE_URL}">Как установить виджет</a>'
+    )
     assert call.kwargs["parse_mode"] == "HTML"
     assert call.kwargs["link_preview_options"].is_disabled
     buttons = [button for row in call.kwargs["reply_markup"].inline_keyboard for button in row]
@@ -74,6 +80,24 @@ async def test_widget_delivery_stays_pending_without_guide_then_binds_message(qu
     assert restarted.repository.queue_widget_campaign() == 0
     assert await restarted.deliver_widget_pending() == 0
     worker.bot.send_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_widget_worker_sends_at_first_start_deadline(tmp_path) -> None:
+    repository = ScheduleRepository(tmp_path / "widgets.db")
+    repository.queue_widget_campaign()
+    repository.record_widget_start(USER_ID, started_at=NOW)
+    repository.save_profile(USER_ID, role="student", target="ИС-22", enqueue_widget=True)
+
+    early = notifier(repository, now=NOW + timedelta(minutes=9, seconds=59))
+    assert await early.deliver_widget_pending() == 0
+    early.bot.send_message.assert_not_awaited()
+
+    restarted = ScheduleRepository(repository.database_path)
+    due = notifier(restarted, early.bot, now=NOW + timedelta(minutes=10))
+    assert await due.deliver_widget_pending() == 1
+    assert await due.deliver_widget_pending() == 0
+    due.bot.send_message.assert_awaited_once()
 
 
 @pytest.mark.asyncio
