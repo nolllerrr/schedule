@@ -41,14 +41,14 @@ async def test_setup_message_without_sender_cannot_change_chat(tmp_path):
     assert _database_snapshot(repo) == before
 
 
-async def test_private_start_without_sender_clears_state_without_analytics():
+async def test_private_start_without_sender_clears_state_without_analytics(tmp_path):
     storage = MemoryStorage()
     state = FSMContext(storage, StorageKey(bot_id=1, chat_id=1, user_id=1))
     await state.set_state(app.ProfileSetup.choosing_teacher)
     await state.update_data(teacher_matches=["old"])
     message = SimpleNamespace(from_user=None, answer=AsyncMock())
     analytics = SimpleNamespace(track=AsyncMock())
-    await app.start(message, state, analytics)
+    await app.start(message, state, analytics, _repository(tmp_path))
     assert await state.get_state() is None
     assert await state.get_data() == {}
     analytics.track.assert_not_awaited()

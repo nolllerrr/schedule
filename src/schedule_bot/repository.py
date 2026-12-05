@@ -27,9 +27,10 @@ from schedule_bot.reports.storage import ReportRepositoryMixin, migrate_reports
 
 
 class ScheduleRepository(ReportRepositoryMixin):
-    SCHEMA_VERSION = 13
+    SCHEMA_VERSION = 14
     BUSY_TIMEOUT_MS = 5_000
     NOTIFICATION_TTL = timedelta(days=7)
+    WIDGET_REMINDER_DELAY = timedelta(minutes=10)
 
     def __init__(
         self, database_path: str | Path, *, notification_timezone: str | None = None,
@@ -115,6 +116,8 @@ class ScheduleRepository(ReportRepositoryMixin):
                         migrate_reports(connection)
                     elif target_version == 13:
                         self._migrate_to_v13(connection)
+                    elif target_version == 14:
+                        self._migrate_to_v14(connection)
                     else:  # pragma: no cover - guards future migration mistakes
                         raise RuntimeError(
                             f"Missing database migration to version {target_version}"
@@ -516,6 +519,15 @@ class ScheduleRepository(ReportRepositoryMixin):
             CREATE INDEX idx_widget_reminders_due
             ON widget_reminders(next_attempt_at, user_id)
             WHERE status = 'pending'
+        """)
+
+    @staticmethod
+    def _migrate_to_v14(connection: sqlite3.Connection) -> None:
+        connection.execute("""
+            CREATE TABLE widget_starts (
+                user_id INTEGER PRIMARY KEY,
+                eligible_at TEXT NOT NULL
+            )
         """)
 
     @staticmethod
@@ -1262,9 +1274,11 @@ class ScheduleRepository(ReportRepositoryMixin):
             if offer_widget:
                 connection.execute(
                     """
-                    INSERT INTO widget_reminders(user_id, updated_at)
-                    SELECT user_id, ? FROM user_profiles
-                    WHERE user_id = ? AND notifications = 1
+                    INSERT INTO widget_reminders(user_id, next_attempt_at, updated_at)
+                    SELECT profile.user_id, COALESCE(start.eligible_at, ''), ?
+                    FROM user_profiles AS profile
+                    LEFT JOIN widget_starts AS start ON start.user_id = profile.user_id
+                    WHERE profile.user_id = ? AND profile.notifications = 1
                     ON CONFLICT(user_id) DO NOTHING
                     """,
                     (timestamp, user_id),
@@ -1299,6 +1313,22 @@ class ScheduleRepository(ReportRepositoryMixin):
             )
             connection.commit()
 
+    def record_widget_start(self, user_id: int, *, started_at: datetime) -> None:
+        """Keep the initial reminder deadline while the user sets up a profile."""
+        self.initialize()
+        eligible_at = self._utc_timestamp(started_at + self.WIDGET_REMINDER_DELAY)
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO widget_starts(user_id, eligible_at)
+                SELECT ?, ?
+                WHERE NOT EXISTS (SELECT 1 FROM user_profiles WHERE user_id = ?)
+                ON CONFLICT(user_id) DO NOTHING
+                """,
+                (user_id, eligible_at, user_id),
+            )
+            connection.commit()
+
     def widget_campaign_count(self) -> int:
         """Preview the number of students currently eligible for the campaign."""
         self.initialize()
@@ -1323,8 +1353,10 @@ class ScheduleRepository(ReportRepositoryMixin):
             )
             cursor = connection.execute(
                 """
-                INSERT INTO widget_reminders(user_id, updated_at)
-                SELECT profile.user_id, ? FROM user_profiles AS profile
+                INSERT INTO widget_reminders(user_id, next_attempt_at, updated_at)
+                SELECT profile.user_id, COALESCE(start.eligible_at, ''), ?
+                FROM user_profiles AS profile
+                LEFT JOIN widget_starts AS start ON start.user_id = profile.user_id
                 WHERE profile.role = 'student' AND profile.notifications = 1
                   AND NOT EXISTS(
                       SELECT 1 FROM widget_reminders AS reminder WHERE reminder.user_id = profile.user_id
@@ -1477,6 +1509,9 @@ class ScheduleRepository(ReportRepositoryMixin):
             profile_cursor = connection.execute(
                 "DELETE FROM user_profiles WHERE user_id = ?", (user_id,)
             )
+            widget_start_cursor = connection.execute(
+                "DELETE FROM widget_starts WHERE user_id = ?", (user_id,)
+            )
             chat_cursor = connection.execute(
                 """
                 UPDATE chat_profiles
@@ -1501,6 +1536,7 @@ class ScheduleRepository(ReportRepositoryMixin):
                 cursor.rowcount > 0
                 for cursor in (
                     profile_cursor,
+                    widget_start_cursor,
                     chat_cursor,
                     events_cursor,
                     outbox_cursor,

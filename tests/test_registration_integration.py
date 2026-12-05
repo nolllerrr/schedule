@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -34,7 +34,10 @@ def state():
 
 
 def message(text="/start"):
-    return SimpleNamespace(text=text, from_user=SimpleNamespace(id=USER), answer=AsyncMock())
+    return SimpleNamespace(
+        text=text, date=datetime(2026, 10, 26, 8, tzinfo=UTC),
+        from_user=SimpleNamespace(id=USER), answer=AsyncMock(),
+    )
 
 
 def callback(data):
@@ -56,7 +59,7 @@ def profile(repo, user=USER):
 async def test_student_registration_and_repeat_start_preserve_profile_and_clear_state(repository, state):
     other_before = profile(repository, OTHER)
     first = message()
-    await app.start(first, state, analytics())
+    await app.start(first, state, analytics(), repository)
     assert [b.callback_data for b in first.answer.call_args.kwargs["reply_markup"].inline_keyboard[0]] == [
         "role:student", "role:teacher"
     ]
@@ -71,7 +74,7 @@ async def test_student_registration_and_repeat_start_preserve_profile_and_clear_
     await state.set_state(app.ProfileSetup.choosing_teacher)
     await state.update_data(teacher_matches=["Иванов И.И."])
     again = message()
-    await app.start(again, state, analytics())
+    await app.start(again, state, analytics(), repository)
     assert await state.get_state() is None
     assert await state.get_data() == {}
     assert profile(repository)["target"] == "ИС-22"
