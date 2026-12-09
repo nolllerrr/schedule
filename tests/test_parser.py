@@ -5,13 +5,20 @@ import pytest
 
 from schedule_bot.parser.excel import (
     ExcelScheduleParser,
+    ScheduleParseError,
     normalize_group,
     parse_filename_date_range,
 )
 
 
-def test_compact_filename_date_range() -> None:
-    assert parse_filename_date_range("21.-23.09.2026.xlsx") == (
+@pytest.mark.parametrize("filename", [
+    "21.-23.09.2026.xlsx",
+    "21-23.09.2026.xlsx",
+    "21.–23.09.2026.xlsx",
+    "Расписание 21 — 23.09.2026.xlsx",
+])
+def test_compact_filename_date_range(filename: str) -> None:
+    assert parse_filename_date_range(filename) == (
         date(2026, 9, 21),
         date(2026, 9, 23),
     )
@@ -28,20 +35,23 @@ def test_compact_filename_date_range_across_months() -> None:
     )
 
 
-def test_full_filename_date_range() -> None:
-    assert parse_filename_date_range("14.09.26-18.09.26.xlsx") == (
+@pytest.mark.parametrize("separator", ["-", " – ", "—", "−"])
+def test_full_filename_date_range(separator: str) -> None:
+    assert parse_filename_date_range(f"14.09.26{separator}18.09.26.xlsx") == (
         date(2026, 9, 14),
         date(2026, 9, 18),
     )
 
 
-@pytest.mark.parametrize("filename", ["05.10.2026.xlsx", "05.10.26.xlsx"])
+@pytest.mark.parametrize("filename", [
+    "05.10.2026.xlsx", "05.10.26.xlsx", "Расписание–05.10.2026.xlsx",
+])
 def test_single_day_filename(filename: str) -> None:
     assert parse_filename_date_range(filename) == (date(2026, 10, 5),) * 2
 
 
 @pytest.mark.parametrize("filename", [
-    "28.09.-02.10.2026.xlsx", "28.09-02.10.2026.xlsx",
+    "28.09.-02.10.2026.xlsx", "28.09-02.10.2026.xlsx", "28.09–02.10.2026.xlsx",
 ])
 def test_filename_range_with_shared_year(filename: str) -> None:
     assert parse_filename_date_range(filename) == (
@@ -53,6 +63,22 @@ def test_filename_range_with_shared_year_across_new_year() -> None:
     assert parse_filename_date_range("30.12.-02.01.2027.xlsx") == (
         date(2026, 12, 30), date(2027, 1, 2),
     )
+
+
+@pytest.mark.parametrize("filename", [
+    "007 - 09.12.2026.xlsx",
+    "007-09.12.2026.xlsx",
+    "007–09.12.2026.xlsx",
+    "07--09.12.2026.xlsx",
+    "07––09.12.2026.xlsx",
+    "07.12.2026 -- 09.12.2026.xlsx",
+    "07.12.2026 — 09.12.xlsx",
+    "07.12.2026 — 09.12.20260.xlsx",
+    "07.-09.12.20260.xlsx",
+])
+def test_malformed_filename_range_is_not_parsed_as_one_day(filename: str) -> None:
+    with pytest.raises(ScheduleParseError):
+        parse_filename_date_range(filename)
 
 
 def test_group_normalization() -> None:

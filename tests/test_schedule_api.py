@@ -261,6 +261,28 @@ async def test_week_distinguishes_empty_and_unpublished_dates(settings: Schedule
 
 
 @pytest.mark.asyncio
+async def test_legacy_unconfirmed_empty_day_is_not_published(settings: ScheduleApiSettings) -> None:
+    # Reproduce an active snapshot created before empty days required a marker.
+    with closing(sqlite3.connect(settings.database_path)) as connection, connection:
+        connection.execute(
+            """
+            UPDATE imports SET empty_dates_json = '[]'
+            WHERE id = (SELECT effective_import_id FROM active_schedule_dates WHERE lesson_date = ?)
+            """,
+            (SATURDAY.isoformat(),),
+        )
+
+    async with client_for(settings) as client:
+        response = await client.get(
+            "/api/v1/schedule", params={"group": GROUP, "date": SATURDAY.isoformat()},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "not_published"
+    assert response.json()["lessons"] == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("utc_time", "current_number", "next_date", "next_number"),
     [

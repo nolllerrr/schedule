@@ -122,6 +122,29 @@ def test_prior_confirmed_empty_day_keeps_header_coverage_against_new_url(tmp_pat
     assert subjects(repo) == []
 
 
+def test_known_empty_winner_requires_confirmation_until_replaced(tmp_path):
+    repo = ScheduleRepository(tmp_path / "legacy-empty.db")
+    wide = schedule("wide.xlsx", days=(DAY, LATER))
+    repo.reconcile_publications([publication("wide", "wide", wide)])
+    # Recreate an accepted legacy snapshot with an unconfirmed empty day.
+    with closing(sqlite3.connect(repo.database_path)) as connection, connection:
+        connection.execute("DELETE FROM lessons WHERE lesson_date = ?", (DAY.isoformat(),))
+    before = active_and_outbox(repo)
+    known = publication("wide", "wide")
+
+    for reason in (None, "Проверено"):
+        with pytest.raises(ImportQuarantinedError, match=f"День {DAY}.*ЗАНЯТИЙ НЕТ"):
+            repo.reconcile_publications([known], approval_reason=reason)
+        assert active_and_outbox(repo) == before
+
+    narrow = schedule("narrow.xlsx", subject="Corrected")
+    result = repo.reconcile_publications([known, publication("narrow", "narrow", narrow)])
+
+    assert not result.skipped
+    assert subjects(repo, day=DAY) == ["Corrected A"]
+    assert subjects(repo, day=LATER) == ["Original A"]
+
+
 def test_missing_source_date_retains_previously_active_schedule(tmp_path):
     repo = ScheduleRepository(tmp_path / "retained.db")
     repo.reconcile_publications([
@@ -132,6 +155,40 @@ def test_missing_source_date_retains_previously_active_schedule(tmp_path):
     assert repo.reconcile_publications([publication("late", "late")]).skipped
     assert active_and_outbox(repo) == before
     assert subjects(repo) == ["Original A"] and subjects(repo, day=LATER) == ["Original A"]
+
+
+def test_independent_publications_can_cover_different_groups(tmp_path):
+    repo = ScheduleRepository(tmp_path / "independent.db")
+    first = schedule("first.xlsx", groups=("A",))
+    second = schedule("second.xlsx", days=(LATER,), groups=("B",))
+
+    result = repo.reconcile_publications([
+        publication("first", "first", first), publication("second", "second", second),
+    ])
+
+    assert result.new_dates == (DAY, LATER)
+    assert result.parsed is not None
+    assert result.parsed.date_groups == {DAY: ("A",), LATER: ("B",)}
+    assert subjects(repo, day=DAY, group="A") == ["Original A"]
+    assert subjects(repo, day=LATER, group="B") == ["Original B"]
+
+
+def test_group_coverage_still_applies_across_days_of_one_workbook(tmp_path):
+    repo = ScheduleRepository(tmp_path / "incomplete.db")
+    first = schedule(groups=("A",))
+    second = schedule(days=(LATER,), groups=("B",))
+    incomplete = replace(
+        first,
+        end_date=LATER,
+        dates=(DAY, LATER),
+        lessons=first.lessons + second.lessons,
+        date_groups=first.date_groups | second.date_groups,
+    )
+
+    with pytest.raises(ImportQuarantinedError, match=f"{LATER}: пропущены группы A"):
+        repo.reconcile_publications([publication("both", "both", incomplete)])
+
+    assert repo.published_dates() == []
 
 
 def test_equal_span_conflict_cannot_replace_current_even_with_approval(tmp_path):

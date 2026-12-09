@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import math
 import os
 import random
@@ -18,10 +19,15 @@ from urllib.parse import unquote, urljoin, urlparse, urlunparse
 import httpx
 from bs4 import BeautifulSoup
 
-from schedule_bot.parser.diagnostics import PublicationCaption, ScheduleParseError
-from schedule_bot.parser.excel import (
-    RUSSIAN_MONTHS, normalize_text, parse_filename_date_range, parse_sheet_date,
+from schedule_bot.parser.diagnostics import (
+    DateRange, PublicationCaption, ScheduleParseError, WorkbookDiagnostic,
 )
+from schedule_bot.parser.excel import (
+    DATE_RANGE_DASHES, RUSSIAN_MONTHS, normalize_text, parse_filename_date_range, parse_sheet_date,
+)
+
+
+logger = logging.getLogger(__name__)
 
 
 class ScheduleDownloadError(RuntimeError):
@@ -80,7 +86,7 @@ class DownloadedSchedule:
 
 
 def _parse_caption(text: str) -> PublicationCaption:
-    caption = normalize_text(text).lower().translate(str.maketrans("–—−", "---"))
+    caption = normalize_text(text).lower().translate(DATE_RANGE_DASHES)
     caption = re.sub(r"^расписание(?: занятий)?(?: на)?\s+", "", caption)
     caption = re.sub(r"\s*г\.?$|\.$", "", caption).strip()
     try:
@@ -192,13 +198,18 @@ class ScheduleDownloader:
     async def find_all(self, *, today: date | None = None) -> list[ScheduleLink]:
         async with self._client() as client:
             response = await self._get(client, self.page_url)
-        return self.select_publications(self.find_all_in_html(response.text), today=today)
+        current = today or datetime.now(timezone.utc).date()
+        links = self.find_all_in_html(response.text, today=current)
+        return self.select_publications(links, today=current)
+
+    def _publication_window(self, today: date) -> DateRange:
+        return today - timedelta(days=self.lookback_days), today + timedelta(days=self.lookahead_days)
 
     def select_publications(self, links: list[ScheduleLink], *, today: date | None = None) -> list[ScheduleLink]:
         if not links:
             raise ScheduleDownloadError("No schedule publications were found")
         current = today or datetime.now(timezone.utc).date()
-        first, last = current - timedelta(days=self.lookback_days), current + timedelta(days=self.lookahead_days)
+        first, last = self._publication_window(current)
         selected = [
             item for item in links
             if any(
@@ -213,7 +224,7 @@ class ScheduleDownloader:
             raise ScheduleDownloadError("Too many schedule publications", category="publication_limit")
         return sorted(selected, key=lambda item: (item.start_date, item.end_date, item.url))
 
-    def find_all_in_html(self, html: str) -> list[ScheduleLink]:
+    def find_all_in_html(self, html: str, *, today: date | None = None) -> list[ScheduleLink]:
         soup = BeautifulSoup(html, "html.parser")
         heading = next(
             (
@@ -229,6 +240,8 @@ class ScheduleDownloader:
             raise ScheduleDownloadError("Schedule table was not found on the page")
 
         candidates: dict[str, ScheduleLink] = {}
+        first_date_error: ScheduleParseError | None = None
+        window = self._publication_window(today) if today is not None else None
         for row in table.find_all("tr"):
             cells = row.find_all("td", recursive=False)
             if len(cells) < self.building:
@@ -238,11 +251,24 @@ class ScheduleDownloader:
                 filename = unquote(Path(urlparse(url).path).name)
                 if not filename.lower().endswith(".xlsx"):
                     continue
+                caption = _parse_caption(anchor.get_text(" ", strip=True))
                 try:
                     start_date, end_date = parse_filename_date_range(filename)
-                except ScheduleParseError:
+                except ValueError as error:
+                    if isinstance(error, ScheduleParseError) and not caption.ranges:
+                        continue
+                    issue = ScheduleParseError(
+                        "Не удалось определить даты публикации по имени файла",
+                        diagnostic=WorkbookDiagnostic(filename, None, caption),
+                    )
+                    if window is not None and any(
+                        end >= window[0] and start <= window[1] for start, end in caption.ranges
+                    ):
+                        raise issue from None
+                    logger.warning("%s", issue)
+                    if first_date_error is None:
+                        first_date_error = issue
                     continue
-                caption = _parse_caption(anchor.get_text(" ", strip=True))
                 if previous := candidates.get(url):
                     caption = PublicationCaption(
                         tuple(dict.fromkeys((*previous.caption.ranges, *caption.ranges))),
@@ -256,6 +282,8 @@ class ScheduleDownloader:
                     caption=caption,
                 )
         if not candidates:
+            if first_date_error is not None:
+                raise first_date_error
             raise ScheduleDownloadError(
                 f"No Excel schedule link was found for building {self.building}"
             )

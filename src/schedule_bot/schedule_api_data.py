@@ -229,12 +229,18 @@ class ScheduleApiData:
             JOIN imports AS i ON i.id = d.effective_import_id
             WHERE d.lesson_date BETWEEN ? AND ?
               AND (
-                EXISTS (
-                    SELECT 1
-                    FROM json_each(json_extract(i.coverage_json, '$."' || d.lesson_date || '"'))
-                    WHERE value = ?
+                EXISTS (SELECT 1 FROM json_each(i.empty_dates_json) WHERE value = d.lesson_date)
+                OR (
+                    EXISTS (
+                        SELECT 1 FROM lessons AS l
+                        WHERE l.is_current = 1 AND l.lesson_date = d.lesson_date
+                    )
+                    AND EXISTS (
+                        SELECT 1
+                        FROM json_each(json_extract(i.coverage_json, '$."' || d.lesson_date || '"'))
+                        WHERE value = ?
+                    )
                 )
-                OR EXISTS (SELECT 1 FROM json_each(i.empty_dates_json) WHERE value = d.lesson_date)
               )
             """,
             (start.isoformat(), end.isoformat(), group),

@@ -41,15 +41,19 @@ def safe_update_diagnostic(error: BaseException, *, stage: str = "update") -> st
     elif any(isinstance(item, ImportQuarantinedError) for item in chain):
         code, reason, stage = "IMPORT_QUARANTINED", "файл изолирован проверкой безопасности импорта", "import"
     elif any(isinstance(item, (ScheduleParseError, BadZipFile, ParseError)) for item in chain):
-        code, reason, stage = "PARSE_ERROR", "Excel не соответствует поддерживаемому формату", "parse"
+        code, reason = "PARSE_ERROR", "Excel не соответствует поддерживаемому формату"
         diagnostic = next(
             (item.diagnostic for item in chain if isinstance(item, ScheduleParseError) and item.diagnostic),
             None,
         )
         if diagnostic is not None:
-            if diagnostic.declared is not None and diagnostic.caption.conflicts_with(diagnostic.declared):
+            if diagnostic.declared is None:
+                reason = "не удалось определить дату по имени файла"
+            elif diagnostic.caption.conflicts_with(diagnostic.declared):
                 reason = "не удалось однозначно подтвердить даты публикации"
             details = "\n" + diagnostic.format(sheet_limit=5)
+        filename_error = diagnostic is not None and diagnostic.declared is None
+        stage = "page" if filename_error and stage in {"fetch", "page"} else "parse"
     elif any(isinstance(item, (TimeoutError, httpx.TimeoutException)) for item in chain):
         if stage in {"delivery", "pin", "pins"}:
             code, reason = "TELEGRAM_TIMEOUT", "Telegram не ответил в установленный срок"

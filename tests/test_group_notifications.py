@@ -179,7 +179,10 @@ async def test_additions_to_published_day_are_changes(
         "empty_day": (),
         "other_group": (replace(lesson, group_name="ПД-22", teacher="Петров П.П."),),
     }[baseline]
-    parsed = ParsedSchedule("29.09.xlsx", day, day, (day,), old_lessons)
+    parsed = ParsedSchedule(
+        "29.09.xlsx", day, day, (day,), old_lessons,
+        confirmed_empty_dates=(day,) if baseline == "empty_day" else (),
+    )
     first = repository.import_schedule(parsed, sha256="original")
     assert first.new_dates == (day,)
     added = replace(lesson, position=2, lesson_label="2 пара", lesson_number=2)
@@ -190,7 +193,8 @@ async def test_additions_to_published_day_are_changes(
         target="ИС-22", configured_by=123,
     )
     result = repository.import_schedule(
-        replace(parsed, lessons=old_lessons + (added,)), sha256="updated"
+        replace(parsed, lessons=old_lessons + (added,), confirmed_empty_dates=()),
+        sha256="updated",
     )
     assert result.new_dates == ()
     bot = FakeBot()
