@@ -25,6 +25,7 @@ async def test_date_selector_reaches_past_dates_on_later_pages(
             end_date=dates[-1],
             dates=dates,
             lessons=(),
+            confirmed_empty_dates=dates,
         ),
         sha256="published-dates",
     )

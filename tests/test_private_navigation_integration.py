@@ -28,7 +28,14 @@ def navigation(tmp_path, monkeypatch):
         Lesson(dates[3], "ПД-12", 2, "2 пара", 2, "10:30", "11:40", "Общая физика", "Иванов И.И.", "30"),
         Lesson(dates[7], "ИС-22", 1, "1 пара", 1, "09:00", "10:10", "Вне недели", "Иванов И.И.", "26"),
     )
-    repository.import_schedule(ParsedSchedule("schedule.xlsx", dates[0], dates[-1], dates, lessons), sha256="navigation")
+    lesson_dates = {lesson.lesson_date for lesson in lessons}
+    repository.import_schedule(
+        ParsedSchedule(
+            "schedule.xlsx", dates[0], dates[-1], dates, lessons,
+            confirmed_empty_dates=tuple(day for day in dates if day not in lesson_dates),
+        ),
+        sha256="navigation",
+    )
     repository.save_profile(OWNER, role="student", target="ИС-22")
 
     class Clock(datetime):

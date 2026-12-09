@@ -6,11 +6,13 @@ import httpx
 import pytest
 
 from schedule_bot import downloader as downloader_module
+from schedule_bot.diagnostics import safe_update_diagnostic
 from schedule_bot.downloader import (
     ScheduleDownloadError,
     ScheduleDownloader,
     resolve_download_url,
 )
+from schedule_bot.parser import ScheduleParseError
 
 
 @pytest.mark.asyncio
@@ -94,6 +96,67 @@ def test_select_publications_rejects_empty_lists() -> None:
 
     with pytest.raises(ScheduleDownloadError, match="No schedule publications"):
         downloader.select_publications([])
+
+
+def test_caption_recognizes_same_range_separators_as_filename(tmp_path) -> None:
+    html = HTML.replace("21.-23.09.2026</a>", "21‒23.09.2026</a>")
+    downloader = ScheduleDownloader("https://example.test/schedule/", tmp_path)
+
+    [link] = downloader.find_all_in_html(html)
+
+    assert link.caption.ranges == ((date(2026, 9, 21), date(2026, 9, 23)),)
+    assert not link.caption.ambiguous
+
+
+def test_invalid_archive_date_does_not_block_current_publications(tmp_path, caplog) -> None:
+    html = HTML.replace(
+        "</a></td>",
+        '</a><a href="/files/31.02.2024.xlsx?token=archive-secret">Архив</a></td>',
+        1,
+    )
+    downloader = ScheduleDownloader("https://example.test/schedule/", tmp_path)
+
+    links = downloader.find_all_in_html(html)
+    selected = downloader.select_publications(links, today=date(2026, 9, 22))
+
+    assert [link.filename for link in selected] == ["21.-23.09.2026.xlsx"]
+    assert "31.02.2024.xlsx" in caplog.text
+    assert "archive-secret" not in caplog.text
+
+
+def test_invalid_calendar_date_is_reported_when_no_publications_remain(tmp_path) -> None:
+    html = HTML.replace("21.-23.09.2026.xlsx", "31.02.2024.xlsx")
+    downloader = ScheduleDownloader("https://example.test/schedule/", tmp_path)
+
+    with pytest.raises(ScheduleParseError) as caught:
+        downloader.find_all_in_html(html)
+
+    diagnostic = safe_update_diagnostic(caught.value, stage="fetch")
+    assert "PARSE_ERROR" in diagnostic
+    assert "Этап: страница источника" in diagnostic
+    assert "дату по имени файла" in diagnostic
+    assert "Файл: 31.02.2024.xlsx" in diagnostic
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filename", ["31.02.2026.xlsx", "07.12.2026 -- 09.12.2026.xlsx"])
+async def test_invalid_filename_with_current_caption_blocks_archive_fallback(
+    tmp_path, monkeypatch, filename,
+) -> None:
+    html = (
+        f'<table><tr><td><a href="/{filename}">07.12.2026г.</a>'
+        '<a href="/19.10.2026.xlsx">19.10.2026г.</a></td></tr></table>'
+    )
+    monkeypatch.setattr(
+        httpx, "AsyncHTTPTransport",
+        lambda **_: httpx.MockTransport(lambda request: httpx.Response(200, text=html)),
+    )
+    downloader = ScheduleDownloader("https://example.test/schedule/", tmp_path)
+
+    with pytest.raises(ScheduleParseError) as caught:
+        await downloader.find_all(today=date(2026, 12, 7))
+
+    assert caught.value.diagnostic.filename == filename
 
 
 def test_resolves_nubex_static_proxy_url() -> None:

@@ -139,10 +139,23 @@ def reconcile_publications(repository: ScheduleRepository, publications: list[Pu
                 (row := connection.execute("SELECT source_import_id FROM active_schedule_dates WHERE lesson_date=?", (day.isoformat(),)).fetchone()) is None or row[0] != owner
             )]
             if not changed_owners:
-                latest = connection.execute("SELECT MAX(effective_import_id) FROM active_schedule_dates").fetchone()[0]
-                connection.commit()
-                names = sorted({item[2].source_filename for item in prepared})
-                return ImportResult(latest, True, (), None, source_filename="; ".join(names), stored_lesson_count=sum(len(item.lessons) for item in snapshots.values()))
+                # Existing winners may predate the check for unconfirmed empty days.
+                confirmed_days: dict[int, set[date]] = {}
+                for owner in {owner for owner, _ in winners.values()}:
+                    parsed = snapshots[owner]
+                    confirmed_days[owner] = {lesson.lesson_date for lesson in parsed.lessons}
+                    confirmed_days[owner].update(parsed.confirmed_empty_dates)
+                if all(day in confirmed_days[owner] for day, (owner, _) in winners.items()):
+                    latest = connection.execute(
+                        "SELECT MAX(effective_import_id) FROM active_schedule_dates"
+                    ).fetchone()[0]
+                    connection.commit()
+                    names = sorted({item[2].source_filename for item in prepared})
+                    return ImportResult(
+                        latest, True, (), None,
+                        source_filename="; ".join(names),
+                        stored_lesson_count=sum(len(item.lessons) for item in snapshots.values()),
+                    )
             days = tuple(sorted(winners))
             effective = ParsedSchedule(
                 source_filename="; ".join(sorted({item[2].source_filename for item in prepared})),
@@ -162,7 +175,10 @@ def reconcile_publications(repository: ScheduleRepository, publications: list[Pu
                     previous_groups[day] = set(json.loads(coverage[0]).get(day.isoformat(), ()))
             for lesson in old_lessons:
                 previous_groups.setdefault(lesson.lesson_date, set()).add(lesson.group_name)
-            errors, anomalies = validate_import(effective, old_lessons, previous_groups, set(days))
+            errors, anomalies = validate_import(
+                effective, old_lessons, previous_groups, set(days),
+                check_workbook_coverage=False,
+            )
             if errors or (anomalies and approval_reason is None):
                 digest = "effective-review:" + hashlib.sha256(json.dumps(
                     [(day.isoformat(), owner) for day, (owner, _) in sorted(winners.items())]

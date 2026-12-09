@@ -65,6 +65,7 @@ CLASS_HOUR_PATTERN = re.compile(r"^кл\.?\s*час$", re.IGNORECASE)
 TIME_PATTERN = re.compile(
     r"(?P<start>\d{1,2}[.:]\d{2})\s*[-–—]\s*(?P<end>\d{1,2}[.:]\d{2})"
 )
+DATE_RANGE_DASHES = str.maketrans("‐‑‒–—−", "------")
 
 
 def normalize_text(value: object) -> str:
@@ -79,12 +80,13 @@ def normalize_group(value: object) -> str:
 
 
 def parse_filename_date_range(filename: str, *, exact: bool = False) -> DateRange:
-    name = Path(filename).stem
+    stem = Path(filename).stem
+    name = stem.translate(DATE_RANGE_DASHES)
     match_date = re.fullmatch if exact else re.search
     full = match_date(
         r"(?<![\d.])(?P<sd>\d{1,2})\.(?P<sm>\d{1,2})\.(?P<sy>\d{2,4})"
         r"\s*-\s*"
-        r"(?P<ed>\d{1,2})\.(?P<em>\d{1,2})\.(?P<ey>\d{2,4})",
+        r"(?P<ed>\d{1,2})\.(?P<em>\d{1,2})\.(?P<ey>\d{2,4})(?!\d)",
         name,
     )
     if full:
@@ -111,8 +113,8 @@ def parse_filename_date_range(filename: str, *, exact: bool = False) -> DateRang
         )
 
     compact = match_date(
-        r"(?<![\d.])(?P<sd>\d{1,2})\.\s*-\s*(?P<ed>\d{1,2})\."
-        r"(?P<month>\d{1,2})\.(?P<year>\d{2,4})",
+        r"(?<![\d.])(?P<sd>\d{1,2})\.?\s*-\s*(?P<ed>\d{1,2})\."
+        r"(?P<month>\d{1,2})\.(?P<year>\d{2,4})(?!\d)",
         name,
     )
     if compact:
@@ -133,18 +135,25 @@ def parse_filename_date_range(filename: str, *, exact: bool = False) -> DateRang
             end_date,
         )
 
+    # Preserve the original title punctuation when matching a single date.
     single = match_date(
         r"(?<![\d.\-])(?P<day>\d{1,2})\.(?P<month>\d{1,2})\."
         r"(?P<year>\d{2,4})(?!\d)",
-        name,
+        stem,
     )
     if single:
-        lesson_date = date(
-            _expand_year(int(single.group("year"))),
-            int(single.group("month")),
-            int(single.group("day")),
+        # A complete endpoint of a malformed range cannot establish a single day.
+        range_fragment = (
+            re.search(r"\d\.*\s*(?:-\s*)+$", name[:single.start()])
+            or re.match(r"\.*\s*(?:-\s*)+\d+(?:\.|\s*$)", name[single.end():])
         )
-        return lesson_date, lesson_date
+        if not range_fragment:
+            lesson_date = date(
+                _expand_year(int(single.group("year"))),
+                int(single.group("month")),
+                int(single.group("day")),
+            )
+            return lesson_date, lesson_date
     raise ScheduleParseError(
         f"Cannot determine the schedule date range from filename: {filename}"
     )
@@ -222,9 +231,13 @@ class ExcelScheduleParser:
         if caption.ambiguous or len(caption.ranges) != 1:
             raise ScheduleParseError("Неоднозначные даты в подписи ссылки", diagnostic=diagnostic)
 
+        declared_start, declared_end = declared
         caption_start, caption_end = caption.ranges[0]
-        confirm_filename = caption_start <= declared[0] and declared[1] <= caption_end
+        confirm_filename = caption_start <= declared_start and declared_end <= caption_end
+        caption_within_filename = declared_start <= caption_start and caption_end <= declared_end
+        nested = confirm_filename or caption_within_filename
         start, end = declared if confirm_filename else (caption_start, caption_end)
+        template_cutoff = min(declared_start, caption_start) if nested else caption_start
         filename_match = "дата подтверждает диапазон в имени файла"
         outside_reason = (
             "лист вне диапазона в имени не является старым скрытым шаблоном"
@@ -238,7 +251,7 @@ class ExcelScheduleParser:
             hidden = part in workbook.hidden_sheet_parts
             if day is None:
                 rejected = True
-            elif not confirm_filename and declared[0] <= day <= declared[1]:
+            elif not nested and declared_start <= day <= declared_end:
                 reason = filename_match
                 rejected = True
             elif start <= day <= end:
@@ -248,7 +261,7 @@ class ExcelScheduleParser:
                 else:
                     reason = filename_match if confirm_filename else "дата совпадает с подписью"
                     confirmed += 1
-            elif hidden and day < caption_start:
+            elif hidden and day < template_cutoff:
                 reason = "старый скрытый лист шаблона"
             else:
                 reason = outside_reason
@@ -359,8 +372,8 @@ class ExcelScheduleParser:
                 validation_errors=validation_errors,
             )
             lessons.extend(day_lessons)
-            if recovering and not day_lessons and not empty_confirmed:
-                validation_errors.append(f"День {sheet_date} не содержит подтверждённых занятий")
+            if not day_lessons and not empty_confirmed:
+                validation_errors.append(f"День {sheet_date} не содержит занятий и отметки ЗАНЯТИЙ НЕТ")
             reason = (
                 "структура блока дня не прошла проверку"
                 if len(validation_errors) > previous_errors else "блок дня распознан"
@@ -369,11 +382,6 @@ class ExcelScheduleParser:
         if not parsed_dates:
             raise ScheduleParseError(
                 "No schedule sheets were parsed",
-                diagnostic=replace(diagnostic, sheets=tuple(sheets)),
-            )
-        if not lessons and not confirmed_empty_dates and not validation_errors:
-            raise ScheduleParseError(
-                "The workbook contains no lessons",
                 diagnostic=replace(diagnostic, sheets=tuple(sheets)),
             )
         if recovering:

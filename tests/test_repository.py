@@ -113,6 +113,7 @@ def test_published_dates_include_past_and_empty_dates_across_imports(
             end_date=date(2026, 9, 24),
             dates=(date(2026, 9, 24),),
             lessons=(),
+            confirmed_empty_dates=(date(2026, 9, 24),),
         ),
         sha256="second-period",
     )

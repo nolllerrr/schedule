@@ -19,6 +19,8 @@ def validate_import(
     old_lessons: list[Lesson],
     previous_groups: dict[date, set[str]],
     previous_dates: set[date],
+    *,
+    check_workbook_coverage: bool = True,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Return structural errors and anomalies requiring an explicit review."""
     errors = list(parsed.validation_errors)
@@ -76,7 +78,10 @@ def validate_import(
         )
     old_counts = Counter((lesson.lesson_date, lesson.group_name) for lesson in old_lessons)
     new_counts = Counter((lesson.lesson_date, lesson.group_name) for lesson in parsed.lessons)
-    book_groups = {group for groups in parsed.date_groups.values() for group in groups}
+    book_groups = (
+        {group for groups in parsed.date_groups.values() for group in groups}
+        if check_workbook_coverage else set()
+    )
     for day in sorted(dates):
         actual_groups = set(parsed.date_groups.get(day, ())) or {
             lesson.group_name for lesson in parsed.lessons if lesson.lesson_date == day
@@ -93,8 +98,8 @@ def validate_import(
         )
         if day in parsed.confirmed_empty_dates:
             continue
-        if old_total and not new_total:
-            anomalies.append(f"{day}: день стал пустым без подтверждения ЗАНЯТИЙ НЕТ")
+        if not new_total:
+            errors.append(f"День {day} не содержит занятий и отметки ЗАНЯТИЙ НЕТ")
         elif old_total >= 4 and new_total <= old_total / 2:
             anomalies.append(
                 f"{day}: число занятий резко уменьшилось ({old_total} → {new_total})"

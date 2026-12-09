@@ -48,7 +48,8 @@ def repository(tmp_path: Path) -> ScheduleRepository:
     )
     repo.import_schedule(
         ParsedSchedule("23.-26.10.2026.xlsx", FRIDAY, MONDAY,
-                       (FRIDAY, SATURDAY, SATURDAY + timedelta(days=1), MONDAY), lessons),
+                       (FRIDAY, SATURDAY, SATURDAY + timedelta(days=1), MONDAY), lessons,
+                       confirmed_empty_dates=(SATURDAY + timedelta(days=1),)),
         sha256="current-schedule",
     )
     return repo

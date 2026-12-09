@@ -688,7 +688,8 @@ async def test_sources_are_independent_and_existing_import_is_advertised(
     repository, _, tracker, _, bot = components(tmp_path, threshold=1)
     day = date(2026, 10, 14)
     repository.import_schedule(
-        ParsedSchedule("14.10.xlsx", day, day, (day,), ()), sha256="initial"
+        ParsedSchedule("14.10.xlsx", day, day, (day,), (), confirmed_empty_dates=(day,)),
+        sha256="initial",
     )
     await tracker.record_failure(download_error())
     assert "Ранее загруженное расписание сохранено" in bot.sent[0][1]

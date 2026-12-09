@@ -166,8 +166,12 @@ async def test_incident_recovers_automatically_and_source_rename_does_not_resend
 
 
 @pytest.mark.asyncio
-async def test_wider_caption_keeps_filename_range_and_previously_published_day(
-    system, tmp_path
+@pytest.mark.parametrize(("filename", "caption"), [
+    (DECEMBER_FILENAME, DECEMBER_LABEL),
+    ("07.-10.12.2026.xlsx", "07.–09.12.2026г."),
+])
+async def test_nested_ranges_use_confirmed_days_and_keep_previously_published_day(
+    system, tmp_path, filename, caption
 ):
     thursday = date(2026, 12, 10)
     thursday_file = write_workbook(
@@ -181,11 +185,11 @@ async def test_wider_caption_keeps_filename_range_and_previously_published_day(
 
     confirmed_days = tuple(date(2026, 12, day) for day in (7, 8, 9))
     workbook = write_workbook(
-        tmp_path / DECEMBER_FILENAME,
+        tmp_path / filename,
         [(f"{day.day} декабря 2026", day, "visible") for day in confirmed_days]
         + [(f"{day} декабря 2026", date(2026, 12, day), "hidden") for day in (3, 4)],
     )
-    system.source.links = [(workbook.name, DECEMBER_LABEL)]
+    system.source.links = [(workbook.name, caption)]
     system.source.files[workbook.name] = workbook.read_bytes()
     await system.automatic()
 
@@ -201,6 +205,50 @@ async def test_wider_caption_keeps_filename_range_and_previously_published_day(
     ]
     assert await system.manual() == "Новых файлов нет."
     assert active_and_outbox(system.repository) == after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filename", ["07.–09.12.2026.xlsx", "07-09.12.2026.xlsx"])
+async def test_compact_filename_range_publishes_all_dates(system, tmp_path, filename):
+    days = tuple(date(2026, 12, day) for day in (7, 8, 9))
+    path = write_workbook(
+        tmp_path / filename, [(day.strftime("%d.%m.%Y"), day, "visible") for day in days],
+    )
+    system.source.links = [(filename, "Скачать")]
+    system.source.files[filename] = path.read_bytes()
+    assert "Импорт завершён" in await system.manual()
+    active, _, _ = active_and_outbox(system.repository)
+    assert [row[0] for row in active] == [day.isoformat() for day in days]
+
+
+@pytest.mark.asyncio
+async def test_empty_day_requires_explicit_marker_even_when_dates_agree(system, tmp_path):
+    first_day, empty_day = date(2026, 12, 7), date(2026, 12, 8)
+    path = write_workbook(
+        tmp_path / "07.-08.12.2026.xlsx",
+        [(day.strftime("%d.%m.%Y"), day, "visible") for day in (first_day, empty_day)],
+    )
+    workbook = load_workbook(path)
+    sheet = workbook.worksheets[1]
+    sheet["C6"] = sheet["C8"] = None
+    workbook.save(path)
+    workbook.close()
+
+    system.source.links = [(path.name, "07.–08.12.2026г.")]
+    system.source.files[path.name] = path.read_bytes()
+    before = active_and_outbox(system.repository)
+    assert "IMPORT_QUARANTINED" in await system.manual()
+    assert active_and_outbox(system.repository) == before
+
+    workbook = load_workbook(path)
+    workbook.worksheets[1]["A1"] = "ЗАНЯТИЙ НЕТ"
+    workbook.save(path)
+    workbook.close()
+    system.source.files[path.name] = path.read_bytes()
+    assert "Импорт завершён" in await system.manual()
+    result = system.notifier.notify_import.await_args.args[0]
+    assert result.new_dates == (first_day, empty_day)
+    assert result.parsed.confirmed_empty_dates == (empty_day,)
 
 
 @pytest.mark.asyncio
@@ -344,15 +392,19 @@ def test_multiday_caption_requires_a_unique_visible_worksheet_for_every_date(tmp
     [
         ([], "листы не подтверждают"),
         ([(9, "hidden")], "лист скрыт"),
-        ([(9, "visible"), (10, "visible")], "лист вне диапазона"),
-        ([(9, "visible"), (10, "hidden")], "лист вне диапазона"),
+        ([(9, "visible"), (10, "visible")], "лист вне (диапазона|подписи)"),
+        ([(9, "visible"), (10, "hidden")], "лист вне (диапазона|подписи)"),
     ],
 )
-def test_wider_caption_requires_complete_and_unambiguous_filename_range(
-    tmp_path, extra_sheets, reason
+@pytest.mark.parametrize(("filename", "caption"), [
+    (DECEMBER_FILENAME, DECEMBER_LABEL),
+    ("07.-10.12.2026.xlsx", "07.–09.12.2026г."),
+])
+def test_nested_ranges_require_complete_and_unambiguous_narrower_range(
+    tmp_path, extra_sheets, reason, filename, caption
 ):
     path = write_workbook(
-        tmp_path / DECEMBER_FILENAME,
+        tmp_path / filename,
         [
             (f"{day} декабря 2026", date(2026, 12, day), state)
             for day, state in [(7, "visible"), (8, "visible"), *extra_sheets]
@@ -360,9 +412,29 @@ def test_wider_caption_requires_complete_and_unambiguous_filename_range(
     )
     downloader = ScheduleDownloader("https://source.test/", tmp_path)
     link = downloader.find_all_in_html(
-        f'<table><tr><td><a href="/{path.name}">{DECEMBER_LABEL}</a></td></tr></table>'
+        f'<table><tr><td><a href="/{path.name}">{caption}</a></td></tr></table>'
     )[0]
     with pytest.raises(ScheduleParseError, match=reason):
+        ExcelScheduleParser().parse(path, caption=link.caption)
+
+
+@pytest.mark.parametrize(("filename", "caption"), [
+    (DECEMBER_FILENAME, "06.–09.12.2026г."),
+    ("06.-09.12.2026.xlsx", "07.–09.12.2026г."),
+])
+def test_nested_ranges_reject_hidden_sheet_within_wider_range(tmp_path, filename, caption):
+    path = write_workbook(
+        tmp_path / filename,
+        [
+            (f"{day} декабря 2026", date(2026, 12, day), "hidden" if day == 6 else "visible")
+            for day in (6, 7, 8, 9)
+        ],
+    )
+    downloader = ScheduleDownloader("https://source.test/", tmp_path)
+    link = downloader.find_all_in_html(
+        f'<table><tr><td><a href="/{path.name}">{caption}</a></td></tr></table>'
+    )[0]
+    with pytest.raises(ScheduleParseError, match="лист вне (диапазона|подписи)"):
         ExcelScheduleParser().parse(path, caption=link.caption)
 
 
