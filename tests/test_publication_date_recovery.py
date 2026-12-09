@@ -25,6 +25,8 @@ MONDAY = date(2026, 11, 23)
 MISNAMED = "26.-27.11.2026.xlsx"
 CORRECTED = "23.11.2026.xlsx"
 LABEL = "23.11.2026г."
+DECEMBER_FILENAME = "07.-09.12.2026.xlsx"
+DECEMBER_LABEL = "07.–10.12.2026г."
 
 
 def write_workbook(
@@ -164,6 +166,44 @@ async def test_incident_recovers_automatically_and_source_rename_does_not_resend
 
 
 @pytest.mark.asyncio
+async def test_wider_caption_keeps_filename_range_and_previously_published_day(
+    system, tmp_path
+):
+    thursday = date(2026, 12, 10)
+    thursday_file = write_workbook(
+        tmp_path / "10.12.2026.xlsx",
+        [("10 декабря 2026", thursday, "visible")],
+        subject="Расписание четверга",
+    )
+    system.source.links = [(thursday_file.name, "10.12.2026г.")]
+    system.source.files[thursday_file.name] = thursday_file.read_bytes()
+    assert "Импорт завершён" in await system.manual()
+
+    confirmed_days = tuple(date(2026, 12, day) for day in (7, 8, 9))
+    workbook = write_workbook(
+        tmp_path / DECEMBER_FILENAME,
+        [(f"{day.day} декабря 2026", day, "visible") for day in confirmed_days]
+        + [(f"{day} декабря 2026", date(2026, 12, day), "hidden") for day in (3, 4)],
+    )
+    system.source.links = [(workbook.name, DECEMBER_LABEL)]
+    system.source.files[workbook.name] = workbook.read_bytes()
+    await system.automatic()
+
+    system.notifier.notify_admins_error.assert_not_awaited()
+    result = system.notifier.notify_import.await_args.args[0]
+    assert result.new_dates == confirmed_days
+    active, _, _ = after = active_and_outbox(system.repository)
+    assert [row[0] for row in active] == [
+        day.isoformat() for day in (*confirmed_days, thursday)
+    ]
+    assert subjects(system.repository, day=thursday, group="ПД-12") == [
+        "Расписание четверга"
+    ]
+    assert await system.manual() == "Новых файлов нет."
+    assert active_and_outbox(system.repository) == after
+
+
+@pytest.mark.asyncio
 async def test_cached_bytes_recheck_new_caption_and_failed_batch_recovers(
     system, incident_workbook, tmp_path
 ):
@@ -297,6 +337,33 @@ def test_multiday_caption_requires_a_unique_visible_worksheet_for_every_date(tmp
     parsed = ExcelScheduleParser().parse(path, caption=link.caption)
     assert parsed.dates == (MONDAY, date(2026, 11, 24))
     assert {lesson.lesson_date for lesson in parsed.lessons} == set(parsed.dates)
+
+
+@pytest.mark.parametrize(
+    ("extra_sheets", "reason"),
+    [
+        ([], "листы не подтверждают"),
+        ([(9, "hidden")], "лист скрыт"),
+        ([(9, "visible"), (10, "visible")], "лист вне диапазона"),
+        ([(9, "visible"), (10, "hidden")], "лист вне диапазона"),
+    ],
+)
+def test_wider_caption_requires_complete_and_unambiguous_filename_range(
+    tmp_path, extra_sheets, reason
+):
+    path = write_workbook(
+        tmp_path / DECEMBER_FILENAME,
+        [
+            (f"{day} декабря 2026", date(2026, 12, day), state)
+            for day, state in [(7, "visible"), (8, "visible"), *extra_sheets]
+        ],
+    )
+    downloader = ScheduleDownloader("https://source.test/", tmp_path)
+    link = downloader.find_all_in_html(
+        f'<table><tr><td><a href="/{path.name}">{DECEMBER_LABEL}</a></td></tr></table>'
+    )[0]
+    with pytest.raises(ScheduleParseError, match=reason):
+        ExcelScheduleParser().parse(path, caption=link.caption)
 
 
 def test_caption_recovery_checks_the_layout(incident_workbook, tmp_path):
