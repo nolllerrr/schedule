@@ -215,14 +215,21 @@ class ExcelScheduleParser:
             ) from error
 
     @staticmethod
-    def _confirm_caption(
+    def _resolve_date_range(
         workbook: WorkbookValues, diagnostic: WorkbookDiagnostic, declared: DateRange,
     ) -> DateRange:
         caption = diagnostic.caption
         if caption.ambiguous or len(caption.ranges) != 1:
             raise ScheduleParseError("Неоднозначные даты в подписи ссылки", diagnostic=diagnostic)
 
-        start, end = caption.ranges[0]
+        caption_start, caption_end = caption.ranges[0]
+        confirm_filename = caption_start <= declared[0] and declared[1] <= caption_end
+        start, end = declared if confirm_filename else (caption_start, caption_end)
+        filename_match = "дата подтверждает диапазон в имени файла"
+        outside_reason = (
+            "лист вне диапазона в имени не является старым скрытым шаблоном"
+            if confirm_filename else "лист вне подписи не является старым скрытым шаблоном"
+        )
         counts = Counter(day for day, _ in diagnostic.sheets)
         confirmed = 0
         rejected = False
@@ -231,26 +238,26 @@ class ExcelScheduleParser:
             hidden = part in workbook.hidden_sheet_parts
             if day is None:
                 rejected = True
-            elif declared[0] <= day <= declared[1]:
-                reason = "дата подтверждает диапазон в имени файла"
+            elif not confirm_filename and declared[0] <= day <= declared[1]:
+                reason = filename_match
                 rejected = True
             elif start <= day <= end:
                 if hidden or counts[day] != 1:
                     reason = "лист скрыт" if hidden else "дата листа повторяется"
                     rejected = True
                 else:
-                    reason = "дата совпадает с подписью"
+                    reason = filename_match if confirm_filename else "дата совпадает с подписью"
                     confirmed += 1
-            elif hidden and day < start:
+            elif hidden and day < caption_start:
                 reason = "старый скрытый лист шаблона"
             else:
-                reason = "лист вне подписи не является старым скрытым шаблоном"
+                reason = outside_reason
                 rejected = True
             sheets.append((day, reason))
 
         if rejected or confirmed != (end - start).days + 1:
             raise ScheduleParseError(
-                "Подпись ссылки и имя файла расходятся, листы не подтверждают подпись однозначно",
+                "Подпись ссылки и имя файла расходятся, листы не подтверждают диапазон однозначно",
                 diagnostic=replace(diagnostic, sheets=tuple(sheets)),
             )
         return start, end
@@ -282,7 +289,7 @@ class ExcelScheduleParser:
             raise ScheduleParseError("Некорректная дата листа", diagnostic=diagnostic)
 
         start_date, end_date = (
-            self._confirm_caption(workbook, diagnostic, declared) if recovering else declared
+            self._resolve_date_range(workbook, diagnostic, declared) if recovering else declared
         )
         lessons: list[Lesson] = []
         parsed_dates: list[date] = []
@@ -372,12 +379,13 @@ class ExcelScheduleParser:
         if recovering:
             if validation_errors:
                 raise ScheduleParseError(
-                    "Листы с датами из подписи не прошли проверку структуры",
+                    "Листы публикации не прошли проверку структуры",
                     diagnostic=replace(diagnostic, sheets=tuple(sheets)),
                 )
             warnings.append(
-                f"Дата по подписи и видимым листам: {format_date_range((start_date, end_date))}. "
-                f"Диапазон в имени: {format_date_range(declared)}"
+                f"Видимые листы подтверждают диапазон {format_date_range((start_date, end_date))}. "
+                f"В имени файла указан диапазон {format_date_range(declared)}, "
+                f"в подписи ссылки — {format_date_range(caption.ranges[0])}."
             )
 
         lessons.sort(
