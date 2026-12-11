@@ -233,17 +233,33 @@ class ExcelScheduleParser:
 
         declared_start, declared_end = declared
         caption_start, caption_end = caption.ranges[0]
-        confirm_filename = caption_start <= declared_start and declared_end <= caption_end
+        counts = Counter(day for day, _ in diagnostic.sheets)
+        month_gap = (
+            (declared_start.year - caption_start.year) * 12
+            + declared_start.month - caption_start.month
+        )
+        previous_month_caption = (
+            declared_start == declared_end
+            and caption_start == caption_end
+            and month_gap == 1
+            and declared_start.day == caption_start.day
+            and declared_start in counts
+        )
+        filename_within_caption = caption_start <= declared_start and declared_end <= caption_end
         caption_within_filename = declared_start <= caption_start and caption_end <= declared_end
-        nested = confirm_filename or caption_within_filename
+        nested = filename_within_caption or caption_within_filename
+        confirm_filename = filename_within_caption or previous_month_caption
         start, end = declared if confirm_filename else (caption_start, caption_end)
-        template_cutoff = min(declared_start, caption_start) if nested else caption_start
+        template_cutoff = caption_start
+        if previous_month_caption:
+            template_cutoff = declared_start
+        elif nested:
+            template_cutoff = min(declared_start, caption_start)
         filename_match = "дата подтверждает диапазон в имени файла"
         outside_reason = (
             "лист вне диапазона в имени не является старым скрытым шаблоном"
             if confirm_filename else "лист вне подписи не является старым скрытым шаблоном"
         )
-        counts = Counter(day for day, _ in diagnostic.sheets)
         confirmed = 0
         rejected = False
         sheets = []
@@ -251,8 +267,11 @@ class ExcelScheduleParser:
             hidden = part in workbook.hidden_sheet_parts
             if day is None:
                 rejected = True
-            elif not nested and declared_start <= day <= declared_end:
+            elif not nested and not confirm_filename and declared_start <= day <= declared_end:
                 reason = filename_match
+                rejected = True
+            elif previous_month_caption and day == caption_start:
+                reason = "дата листа совпадает с подписью предыдущего месяца"
                 rejected = True
             elif start <= day <= end:
                 if hidden or counts[day] != 1:
