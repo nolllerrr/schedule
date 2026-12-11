@@ -15,6 +15,7 @@ from test_publication_regressions import active_and_outbox, subjects
 from schedule_bot.bot import app
 from schedule_bot.downloader import ScheduleDownloader
 from schedule_bot.parser import ExcelScheduleParser, ScheduleParseError
+from schedule_bot.parser.diagnostics import PublicationCaption
 from schedule_bot.parser.excel import WEEKDAYS
 from schedule_bot.repository import ScheduleRepository
 from schedule_bot.services import ScheduleUpdater
@@ -163,6 +164,42 @@ async def test_incident_recovers_automatically_and_source_rename_does_not_resend
     await system.automatic()
     assert system.notifier.notify_import.await_args.args[0].skipped
     assert active_and_outbox(system.repository) == before
+
+
+@pytest.mark.asyncio
+async def test_previous_month_caption_uses_confirmed_file_date_without_resending(system, tmp_path):
+    previous_day = date(2026, 12, 11)
+    previous_workbook = write_workbook(
+        tmp_path / "11.12.2026.xlsx",
+        [("11 декабря 2026", previous_day, "visible")],
+        subject="Расписание пятницы",
+    )
+    system.source.links = [(previous_workbook.name, "11.12.2026г.")]
+    system.source.files[previous_workbook.name] = previous_workbook.read_bytes()
+    assert "Импорт завершён" in await system.manual()
+    _, _, previous_deliveries = active_and_outbox(system.repository)
+
+    confirmed_day = date(2026, 12, 14)
+    workbook = write_workbook(
+        tmp_path / "14.12.2026.xlsx",
+        [("14 декабря 2026", confirmed_day, "visible")]
+        + [(f"{day} декабря 2026", date(2026, 12, day), "hidden") for day in range(8, 12)],
+    )
+    system.source.links = [(workbook.name, "14.11.2026г.")]
+    system.source.files[workbook.name] = workbook.read_bytes()
+    await system.automatic()
+
+    system.notifier.notify_admins_error.assert_not_awaited()
+    result = system.notifier.notify_import.await_args.args[0]
+    assert result.new_dates == (confirmed_day,)
+    assert system.repository.published_dates() == [previous_day, confirmed_day]
+    assert subjects(system.repository, day=previous_day, group="ПД-12") == ["Расписание пятницы"]
+    assert subjects(system.repository, day=confirmed_day, group="ПД-12") == ["Синтетическое занятие"]
+    _, _, deliveries = after = active_and_outbox(system.repository)
+    assert len(deliveries) == len(previous_deliveries) + 1
+    assert await system.manual() == "Новых файлов нет."
+    assert system.source.not_modified == [workbook.name]
+    assert active_and_outbox(system.repository) == after
 
 
 @pytest.mark.asyncio
@@ -344,6 +381,45 @@ def test_conflicting_evidence_rejects_workbook(tmp_path, sheets, reason):
     with pytest.raises(ScheduleParseError, match=reason) as caught:
         ExcelScheduleParser().parse(path, caption=link.caption)
     assert "личная заметка" not in str(caught.value)
+
+
+@pytest.mark.parametrize("extra_sheet", [
+    ("11 декабря 2026", date(2026, 12, 11), "visible"),
+    ("14 ноября 2026", date(2026, 11, 14), "hidden"),
+    ("14.12.2026", date(2026, 12, 14), "hidden"),
+    ("15 декабря 2026", date(2026, 12, 15), "hidden"),
+])
+def test_previous_month_caption_rejects_conflicting_sheet_evidence(tmp_path, extra_sheet):
+    file_day, caption_day = date(2026, 12, 14), date(2026, 11, 14)
+    path = write_workbook(
+        tmp_path / "14.12.2026.xlsx",
+        [("14 декабря 2026", file_day, "visible"), extra_sheet],
+    )
+    with pytest.raises(ScheduleParseError, match="не подтверждают диапазон"):
+        ExcelScheduleParser().parse(path, caption=PublicationCaption(((caption_day, caption_day),)))
+
+
+@pytest.mark.parametrize("caption_day", [date(2026, 11, 13), date(2027, 1, 14)])
+def test_other_disjoint_single_day_captions_do_not_use_file_date(tmp_path, caption_day):
+    path = write_workbook(
+        tmp_path / "14.12.2026.xlsx",
+        [("14 декабря 2026", date(2026, 12, 14), "visible")],
+    )
+    with pytest.raises(ScheduleParseError, match="не подтверждают диапазон"):
+        ExcelScheduleParser().parse(path, caption=PublicationCaption(((caption_day, caption_day),)))
+
+
+def test_previous_month_caption_still_applies_if_only_its_day_is_confirmed(tmp_path):
+    caption_day = date(2026, 11, 14)
+    path = write_workbook(
+        tmp_path / "14.12.2026.xlsx",
+        [("14 ноября 2026", caption_day, "visible")],
+    )
+    parsed = ExcelScheduleParser().parse(
+        path, caption=PublicationCaption(((caption_day, caption_day),)),
+    )
+    assert parsed.dates == (caption_day,)
+    assert {lesson.lesson_date for lesson in parsed.lessons} == {caption_day}
 
 
 def test_caption_combines_duplicate_links_and_selects_date_outside_filename_window(
