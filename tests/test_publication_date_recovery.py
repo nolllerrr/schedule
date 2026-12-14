@@ -167,7 +167,10 @@ async def test_incident_recovers_automatically_and_source_rename_does_not_resend
 
 
 @pytest.mark.asyncio
-async def test_previous_month_caption_uses_confirmed_file_date_without_resending(system, tmp_path):
+@pytest.mark.parametrize("caption", ["14.11.2026г.", "14.–15.11.2026г."])
+async def test_previous_month_caption_uses_confirmed_file_date_without_resending(
+    system, tmp_path, caption
+):
     previous_day = date(2026, 12, 11)
     previous_workbook = write_workbook(
         tmp_path / "11.12.2026.xlsx",
@@ -185,7 +188,7 @@ async def test_previous_month_caption_uses_confirmed_file_date_without_resending
         [("14 декабря 2026", confirmed_day, "visible")]
         + [(f"{day} декабря 2026", date(2026, 12, day), "hidden") for day in range(8, 12)],
     )
-    system.source.links = [(workbook.name, "14.11.2026г.")]
+    system.source.links = [(workbook.name, caption)]
     system.source.files[workbook.name] = workbook.read_bytes()
     await system.automatic()
 
@@ -397,6 +400,20 @@ def test_previous_month_caption_rejects_conflicting_sheet_evidence(tmp_path, ext
     )
     with pytest.raises(ScheduleParseError, match="не подтверждают диапазон"):
         ExcelScheduleParser().parse(path, caption=PublicationCaption(((caption_day, caption_day),)))
+
+
+@pytest.mark.parametrize("day", [14, 15, 16])
+def test_previous_month_range_rejects_even_hidden_caption_dates(tmp_path, day):
+    path = write_workbook(
+        tmp_path / "14.12.2026.xlsx",
+        [
+            ("14 декабря 2026", date(2026, 12, 14), "visible"),
+            (f"{day} ноября 2026", date(2026, 11, day), "hidden"),
+        ],
+    )
+    caption = PublicationCaption(((date(2026, 11, 14), date(2026, 11, 16)),))
+    with pytest.raises(ScheduleParseError, match="не подтверждают диапазон"):
+        ExcelScheduleParser().parse(path, caption=caption)
 
 
 @pytest.mark.parametrize("caption_day", [date(2026, 11, 13), date(2027, 1, 14)])
