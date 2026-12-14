@@ -239,10 +239,11 @@ class ExcelScheduleParser:
             + declared_start.month - caption_start.month
         )
         previous_month_caption = (
-            declared_start == declared_end
-            and (caption_start.year, caption_start.month) == (caption_end.year, caption_end.month)
+            (caption_start.year, caption_start.month) == (caption_end.year, caption_end.month)
+            and (declared_start.year, declared_start.month) == (declared_end.year, declared_end.month)
             and month_gap == 1
             and declared_start.day == caption_start.day
+            and (declared_start == declared_end or declared_end.day == caption_end.day)
             and declared_start in counts
         )
         filename_within_caption = caption_start <= declared_start and declared_end <= caption_end
