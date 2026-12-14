@@ -240,7 +240,7 @@ class ExcelScheduleParser:
         )
         previous_month_caption = (
             declared_start == declared_end
-            and caption_start == caption_end
+            and (caption_start.year, caption_start.month) == (caption_end.year, caption_end.month)
             and month_gap == 1
             and declared_start.day == caption_start.day
             and declared_start in counts
@@ -270,7 +270,7 @@ class ExcelScheduleParser:
             elif not nested and not confirm_filename and declared_start <= day <= declared_end:
                 reason = filename_match
                 rejected = True
-            elif previous_month_caption and day == caption_start:
+            elif previous_month_caption and caption_start <= day <= caption_end:
                 reason = "дата листа совпадает с подписью предыдущего месяца"
                 rejected = True
             elif start <= day <= end:
