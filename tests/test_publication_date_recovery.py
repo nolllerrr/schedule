@@ -214,6 +214,47 @@ async def test_previous_month_caption_uses_confirmed_file_dates_without_resendin
 
 
 @pytest.mark.asyncio
+async def test_previous_month_caption_updates_visible_days_after_hidden_prefix(
+    system, tmp_path
+):
+    filename = "14.-17.12.2026.xlsx"
+    days = tuple(date(2026, 12, day) for day in range(14, 18))
+    sheets = [(f"{day:%d.%m.%Y}", day, "visible") for day in days]
+    initial = write_workbook(tmp_path / filename, sheets, subject="Прежнее расписание")
+    system.source.links = [(filename, "14.–17.12.2026г.")]
+    system.source.files[filename] = initial.read_bytes()
+    assert "Импорт завершён" in await system.manual()
+    active_before, _, deliveries_before = active_and_outbox(system.repository)
+
+    updated = write_workbook(
+        tmp_path / filename,
+        [(title, day, "hidden") for title, day, _ in sheets[:2]]
+        + sheets[2:]
+        + [("11.12.2026", date(2026, 12, 11), "hidden")],
+        subject="Обновлённое расписание",
+    )
+    system.source.links = [(filename, "14.–17.11.2026г.")]
+    system.source.files[filename] = updated.read_bytes()
+    await system.automatic()
+
+    system.notifier.notify_admins_error.assert_not_awaited()
+    result = system.notifier.notify_import.await_args.args[0]
+    assert result.parsed.dates == days[2:]
+    assert {change.lesson_date for change in result.changes} == set(days[2:])
+    assert system.repository.published_dates() == list(days)
+    for day in days[:2]:
+        assert subjects(system.repository, day=day, group="ПД-12") == ["Прежнее расписание"]
+    for day in days[2:]:
+        assert subjects(system.repository, day=day, group="ПД-12") == ["Обновлённое расписание"]
+    active, _, deliveries = after = active_and_outbox(system.repository)
+    assert active[:2] == active_before[:2]
+    assert len(deliveries) == len(deliveries_before) + 2
+    assert await system.manual() == "Новых файлов нет."
+    assert system.source.not_modified == [filename]
+    assert active_and_outbox(system.repository) == after
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("filename", "caption"), [
     (DECEMBER_FILENAME, DECEMBER_LABEL),
     ("07.-10.12.2026.xlsx", "07.–09.12.2026г."),
@@ -445,6 +486,37 @@ def test_previous_month_caption_requires_unambiguous_file_range(
         sheets.append((title, sheet_date, state))
     path = write_workbook(tmp_path / "14.-15.12.2026.xlsx", sheets)
     caption = PublicationCaption(((date(2026, 11, 14), date(2026, 11, caption_end_day)),))
+    with pytest.raises(ScheduleParseError, match=reason):
+        ExcelScheduleParser().parse(path, caption=caption)
+
+
+@pytest.mark.parametrize(
+    ("states", "extra_sheets", "reason"),
+    [
+        (("hidden", None, "visible", "visible"), [], "не подтверждают диапазон"),
+        (("hidden", "visible", "hidden", "visible"), [], "лист скрыт"),
+        (
+            ("hidden", "hidden", "visible", "visible"),
+            [("14.11.2026", date(2026, 11, 14), "hidden")],
+            "подписью предыдущего месяца",
+        ),
+        (
+            ("hidden", "hidden", "visible", "visible"),
+            [("14 декабря 2026", date(2026, 12, 14), "hidden")],
+            "дата листа повторяется",
+        ),
+    ],
+)
+def test_previous_month_caption_rejects_ambiguous_hidden_prefix(
+    tmp_path, states, extra_sheets, reason
+):
+    sheets = [
+        (f"{day}.12.2026", date(2026, 12, day), state)
+        for day, state in enumerate(states, start=14)
+        if state is not None
+    ]
+    path = write_workbook(tmp_path / "14.-17.12.2026.xlsx", sheets + extra_sheets)
+    caption = PublicationCaption(((date(2026, 11, 14), date(2026, 11, 17)),))
     with pytest.raises(ScheduleParseError, match=reason):
         ExcelScheduleParser().parse(path, caption=caption)
 

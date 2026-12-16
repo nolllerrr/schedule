@@ -261,11 +261,25 @@ class ExcelScheduleParser:
             "лист вне диапазона в имени не является старым скрытым шаблоном"
             if confirm_filename else "лист вне подписи не является старым скрытым шаблоном"
         )
+        worksheets = [
+            (day, reason, part in workbook.hidden_sheet_parts)
+            for (_, part), (day, reason) in zip(workbook.sheets, diagnostic.sheets, strict=True)
+        ]
+        visible_start = start
+        if previous_month_caption:
+            # Validate every date in the filename before publishing the visible suffix.
+            visible_start = min(
+                (
+                    day for day, _, hidden in worksheets
+                    if day is not None and not hidden and start <= day <= end
+                ),
+                default=start,
+            )
+
         confirmed = 0
         rejected = False
         sheets = []
-        for (_, part), (day, reason) in zip(workbook.sheets, diagnostic.sheets, strict=True):
-            hidden = part in workbook.hidden_sheet_parts
+        for day, reason, hidden in worksheets:
             if day is None:
                 rejected = True
             elif not nested and not confirm_filename and declared_start <= day <= declared_end:
@@ -275,12 +289,18 @@ class ExcelScheduleParser:
                 reason = "дата листа совпадает с подписью предыдущего месяца"
                 rejected = True
             elif start <= day <= end:
-                if hidden or counts[day] != 1:
-                    reason = "лист скрыт" if hidden else "дата листа повторяется"
+                if counts[day] != 1:
+                    reason = "дата листа повторяется"
+                    rejected = True
+                elif hidden and day >= visible_start:
+                    reason = "лист скрыт"
                     rejected = True
                 else:
-                    reason = filename_match if confirm_filename else "дата совпадает с подписью"
                     confirmed += 1
+                    if hidden:
+                        reason = "скрытый лист перед видимой частью диапазона"
+                    else:
+                        reason = filename_match if confirm_filename else "дата совпадает с подписью"
             elif hidden and day < template_cutoff:
                 reason = "старый скрытый лист шаблона"
             else:
@@ -293,7 +313,7 @@ class ExcelScheduleParser:
                 "Подпись ссылки и имя файла расходятся, листы не подтверждают диапазон однозначно",
                 diagnostic=replace(diagnostic, sheets=tuple(sheets)),
             )
-        return start, end
+        return visible_start, end
 
     def _parse_workbook(
         self,
