@@ -243,7 +243,6 @@ class ExcelScheduleParser:
             and (declared_start.year, declared_start.month) == (declared_end.year, declared_end.month)
             and month_gap == 1
             and declared_start.day == caption_start.day
-            and (declared_start == declared_end or declared_end.day == caption_end.day)
             and declared_start in counts
         )
         filename_within_caption = caption_start <= declared_start and declared_end <= caption_end
@@ -251,11 +250,6 @@ class ExcelScheduleParser:
         nested = filename_within_caption or caption_within_filename
         confirm_filename = filename_within_caption or previous_month_caption
         start, end = declared if confirm_filename else (caption_start, caption_end)
-        template_cutoff = caption_start
-        if previous_month_caption:
-            template_cutoff = declared_start
-        elif nested:
-            template_cutoff = min(declared_start, caption_start)
         filename_match = "дата подтверждает диапазон в имени файла"
         outside_reason = (
             "лист вне диапазона в имени не является старым скрытым шаблоном"
@@ -265,16 +259,15 @@ class ExcelScheduleParser:
             (day, reason, part in workbook.hidden_sheet_parts)
             for (_, part), (day, reason) in zip(workbook.sheets, diagnostic.sheets, strict=True)
         ]
-        visible_start = start
+        visible_start, visible_end = start, end
         if previous_month_caption:
-            # Validate every date in the filename before publishing the visible suffix.
-            visible_start = min(
-                (
-                    day for day, _, hidden in worksheets
-                    if day is not None and not hidden and start <= day <= end
-                ),
-                default=start,
-            )
+            # Only the contiguous visible part of the declared range is published.
+            visible_days = [
+                day for day, _, hidden in worksheets
+                if day is not None and not hidden and start <= day <= end
+            ]
+            if visible_days:
+                visible_start, visible_end = min(visible_days), max(visible_days)
 
         confirmed = 0
         rejected = False
@@ -292,16 +285,24 @@ class ExcelScheduleParser:
                 if counts[day] != 1:
                     reason = "дата листа повторяется"
                     rejected = True
-                elif hidden and day >= visible_start:
+                elif hidden and visible_start <= day <= visible_end:
                     reason = "лист скрыт"
                     rejected = True
                 else:
                     confirmed += 1
                     if hidden:
-                        reason = "скрытый лист перед видимой частью диапазона"
+                        reason = "скрытый лист за пределами видимой части диапазона"
                     else:
                         reason = filename_match if confirm_filename else "дата совпадает с подписью"
-            elif hidden and day < template_cutoff:
+            elif previous_month_caption:
+                # Neither a stale template nor a prepared worksheet for a future day
+                # can extend the publication beyond its corroborated filename.
+                reason = "пропущен: дата вне диапазона имени файла"
+            elif nested and (
+                day < min(declared_start, caption_start) or day > max(declared_end, caption_end)
+            ):
+                reason = "пропущен: дата вне обоих диапазонов"
+            elif not nested and hidden and day < caption_start:
                 reason = "старый скрытый лист шаблона"
             else:
                 reason = outside_reason
@@ -313,7 +314,7 @@ class ExcelScheduleParser:
                 "Подпись ссылки и имя файла расходятся, листы не подтверждают диапазон однозначно",
                 diagnostic=replace(diagnostic, sheets=tuple(sheets)),
             )
-        return visible_start, end
+        return visible_start, visible_end
 
     def _parse_workbook(
         self,
