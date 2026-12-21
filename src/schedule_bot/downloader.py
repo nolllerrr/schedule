@@ -76,6 +76,7 @@ class ScheduleLink:
     start_date: date
     end_date: date
     caption: PublicationCaption = PublicationCaption()
+    filename_confirmed: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,10 +89,18 @@ class DownloadedSchedule:
 def _parse_caption(text: str) -> PublicationCaption:
     caption = normalize_text(text).lower().translate(DATE_RANGE_DASHES)
     caption = re.sub(r"^расписание(?: занятий)?(?: на)?\s+", "", caption)
-    caption = re.sub(r"\s*г\.?$|\.$", "", caption).strip()
+    caption = re.sub(r"\s*(?:года|г\.?)$|\.$", "", caption).strip()
     try:
         if re.fullmatch(r"[\d. -]+", caption):
             dates = parse_filename_date_range(f"{caption}.xlsx", exact=True)
+            return PublicationCaption((dates,), ambiguous=dates[0] > dates[1])
+        text_range = re.fullmatch(
+            rf"(\d{{1,2}})\s*[-–]\s*(\d{{1,2}})\s+({'|'.join(RUSSIAN_MONTHS)})\s+(\d{{4}})",
+            caption,
+        )
+        if text_range:
+            first, last, month, year = text_range.groups()
+            dates = (date(int(year), RUSSIAN_MONTHS[month], int(first)), date(int(year), RUSSIAN_MONTHS[month], int(last)))
             return PublicationCaption((dates,), ambiguous=dates[0] > dates[1])
         day = parse_sheet_date(caption, exact=True)
         if day is not None:
@@ -239,7 +248,7 @@ class ScheduleDownloader:
         if table is None:
             raise ScheduleDownloadError("Schedule table was not found on the page")
 
-        candidates: dict[str, ScheduleLink] = {}
+        anchors: dict[str, tuple[str, PublicationCaption]] = {}
         first_date_error: ScheduleParseError | None = None
         window = self._publication_window(today) if today is not None else None
         for row in table.find_all("tr"):
@@ -252,9 +261,24 @@ class ScheduleDownloader:
                 if not filename.lower().endswith(".xlsx"):
                     continue
                 caption = _parse_caption(anchor.get_text(" ", strip=True))
-                try:
-                    start_date, end_date = parse_filename_date_range(filename)
-                except ValueError as error:
+                if previous := anchors.get(url):
+                    caption = PublicationCaption(
+                        tuple(dict.fromkeys((*previous[1].ranges, *caption.ranges))),
+                        ambiguous=previous[1].ambiguous or caption.ambiguous,
+                    )
+                anchors[url] = (filename, caption)
+        candidates: list[ScheduleLink] = []
+        for url, (filename, caption) in anchors.items():
+            filename_confirmed = True
+            try:
+                start_date, end_date = parse_filename_date_range(filename)
+                if start_date > end_date:
+                    raise ValueError("Invalid schedule date range")
+            except ValueError as error:
+                if caption.single_range is not None:
+                    start_date, end_date = caption.single_range
+                    filename_confirmed = False
+                else:
                     if isinstance(error, ScheduleParseError) and not caption.ranges:
                         continue
                     issue = ScheduleParseError(
@@ -269,25 +293,21 @@ class ScheduleDownloader:
                     if first_date_error is None:
                         first_date_error = issue
                     continue
-                if previous := candidates.get(url):
-                    caption = PublicationCaption(
-                        tuple(dict.fromkeys((*previous.caption.ranges, *caption.ranges))),
-                        ambiguous=previous.caption.ambiguous or caption.ambiguous,
-                    )
-                candidates[url] = ScheduleLink(
-                    url=url,
-                    filename=filename,
-                    start_date=start_date,
-                    end_date=end_date,
-                    caption=caption,
-                )
+            candidates.append(ScheduleLink(
+                url=url,
+                filename=filename,
+                start_date=start_date,
+                end_date=end_date,
+                caption=caption,
+                filename_confirmed=filename_confirmed,
+            ))
         if not candidates:
             if first_date_error is not None:
                 raise first_date_error
             raise ScheduleDownloadError(
                 f"No Excel schedule link was found for building {self.building}"
             )
-        return list(candidates.values())
+        return candidates
 
     async def download(self, link: ScheduleLink) -> DownloadedSchedule:
         cache_entry = self._publication_cache.get(link.url)

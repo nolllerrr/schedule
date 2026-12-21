@@ -18,6 +18,7 @@ from schedule_bot.import_validation import ImportQuarantinedError
 from schedule_bot.parser import ExcelScheduleParser, ScheduleParseError
 from schedule_bot.parser.diagnostics import PublicationCaption
 from schedule_bot.parser.excel import WEEKDAYS
+from schedule_bot.publications import PublicationInput
 from schedule_bot.repository import ScheduleRepository
 from schedule_bot.schedule_api_data import ScheduleApiData
 from schedule_bot.services import ScheduleUpdater
@@ -401,6 +402,11 @@ async def test_previous_month_caption_updates_visible_days_after_hidden_prefix(
     assert system.source.not_modified == [filename]
     assert active_and_outbox(system.repository) == after
 
+    for corrected_caption in ("14.–17.12.2026г.", "Скачать"):
+        system.source.links = [(filename, corrected_caption)]
+        assert await system.manual() == "Новых файлов нет."
+        assert active_and_outbox(system.repository) == after
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("filename", "caption"), [
@@ -777,9 +783,7 @@ def test_multiday_caption_requires_a_unique_visible_worksheet_for_every_date(tmp
     ("extra_sheets", "reason"),
     [
         ([], "листы не подтверждают"),
-        ([(9, "hidden")], "лист скрыт"),
-        ([(9, "visible"), (10, "visible")], "лист вне (диапазона|подписи)"),
-        ([(9, "visible"), (10, "hidden")], "лист вне (диапазона|подписи)"),
+        ([(9, "hidden"), (10, "visible")], "лист скрыт"),
     ],
 )
 @pytest.mark.parametrize(("filename", "caption"), [
@@ -808,7 +812,7 @@ def test_nested_ranges_require_complete_and_unambiguous_narrower_range(
     (DECEMBER_FILENAME, "06.–09.12.2026г."),
     ("06.-09.12.2026.xlsx", "07.–09.12.2026г."),
 ])
-def test_nested_ranges_reject_hidden_sheet_within_wider_range(tmp_path, filename, caption):
+def test_nested_ranges_ignore_hidden_sheet_within_wider_range(tmp_path, filename, caption):
     path = write_workbook(
         tmp_path / filename,
         [
@@ -820,8 +824,145 @@ def test_nested_ranges_reject_hidden_sheet_within_wider_range(tmp_path, filename
     link = downloader.find_all_in_html(
         f'<table><tr><td><a href="/{path.name}">{caption}</a></td></tr></table>'
     )[0]
-    with pytest.raises(ScheduleParseError, match="лист вне (диапазона|подписи)"):
-        ExcelScheduleParser().parse(path, caption=link.caption)
+    parsed = ExcelScheduleParser().parse(path, caption=link.caption)
+    assert parsed.dates == tuple(date(2026, 12, day) for day in (7, 8, 9))
+
+
+@pytest.mark.parametrize("state,expected_days", [
+    ("visible", (7, 8, 9, 10)), ("hidden", (7, 8, 9)),
+])
+@pytest.mark.parametrize("filename,caption", [
+    (DECEMBER_FILENAME, DECEMBER_LABEL),
+    ("07.-10.12.2026.xlsx", "07.–09.12.2026г."),
+])
+def test_nested_ranges_use_wider_scope_only_when_visible_sheets_confirm_it(tmp_path, state, expected_days, filename, caption):
+    path = write_workbook(tmp_path / filename, [
+        (f"{day:02}.12.2026", date(2026, 12, day), state if day == 10 else "visible")
+        for day in range(7, 11)
+    ])
+    link = ScheduleDownloader("https://source.test/", tmp_path).find_all_in_html(
+        f'<table><tr><td><a href="/{filename}">{caption}</a></td></tr></table>'
+    )[0]
+    parsed = ExcelScheduleParser().parse(path, caption=link.caption)
+    assert parsed.dates == tuple(date(2026, 12, day) for day in expected_days)
+
+
+@pytest.mark.parametrize("last_day", [9, 10])
+def test_partially_overlapping_ranges_require_one_corroborated_scope(tmp_path, last_day):
+    path = write_workbook(tmp_path / DECEMBER_FILENAME, [
+        (f"{day:02}.12.2026", date(2026, 12, day), "visible") for day in range(7, last_day + 1)
+    ])
+    caption = PublicationCaption(((date(2026, 12, 8), date(2026, 12, 10)),))
+    if last_day == 9:
+        assert ExcelScheduleParser().parse(path, caption=caption).dates == tuple(date(2026, 12, day) for day in range(7, 10))
+    else:
+        with pytest.raises(ScheduleParseError, match="Пересекающиеся диапазоны"):
+            ExcelScheduleParser().parse(path, caption=caption)
+
+
+def test_previous_month_caption_can_cross_calendar_year(tmp_path):
+    days = (date(2026, 12, 30), date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 2))
+    path = write_workbook(tmp_path / "30.12.-02.01.2027.xlsx", [
+        (f"{day:%d.%m.%Y} г.", day, "visible") for day in days
+    ])
+    caption = PublicationCaption(((date(2026, 11, 30), date(2026, 12, 2)),))
+    assert ExcelScheduleParser().parse(path, caption=caption).dates == days
+
+
+@pytest.mark.parametrize("caption_day", [date(2026, 12, 20), date(2025, 12, 21)])
+def test_disjoint_caption_typo_can_be_resolved_by_printed_day_heading(tmp_path, caption_day):
+    day = date(2026, 12, 21)
+    path = write_workbook(tmp_path / "21.12.2026.xlsx", [("21 декабря 2026", day, "visible")])
+    workbook = load_workbook(path)
+    workbook.active["G2"] = "Расписание учебных занятий на 21 декабря 2026 учебного года"
+    workbook.save(path)
+    workbook.close()
+    caption = PublicationCaption(((caption_day, caption_day),))
+    parsed = ExcelScheduleParser().parse(path, caption=caption)
+    assert parsed.dates == (day,)
+    with pytest.raises(ScheduleParseError, match="не подтверждают диапазон"):
+        ExcelScheduleParser().parse(path, caption=PublicationCaption(((date(2026, 12, 22),) * 2,)))
+
+    workbook = load_workbook(path)
+    workbook.active["G2"] = "Расписание учебных занятий на 22 декабря 2026 учебного года"
+    workbook.save(path)
+    workbook.close()
+    with pytest.raises(ScheduleParseError, match="дата в заголовке расписания не подтверждена"):
+        ExcelScheduleParser().parse(path, caption=caption)
+
+
+@pytest.mark.parametrize("template_title", ["Шаблон", "31.02.2026"])
+def test_undated_hidden_template_does_not_block_corroborated_publication(tmp_path, template_title):
+    day = date(2026, 12, 21)
+    path = write_workbook(tmp_path / "21.12.2026.xlsx", [
+        ("21.12.2026", day, "visible"), (template_title, date(2026, 12, 18), "hidden"),
+    ])
+    for caption in (PublicationCaption(), PublicationCaption(((date(2026, 11, 21),) * 2,))):
+        assert ExcelScheduleParser().parse(path, caption=caption).dates == (day,)
+
+
+@pytest.mark.asyncio
+async def test_aligned_caption_rechecks_legacy_snapshot_and_retains_hidden_day(system, tmp_path):
+    first, second = date(2026, 12, 14), date(2026, 12, 15)
+    path = write_workbook(tmp_path / "14.-15.12.2026.xlsx", [
+        (f"{day:%d.%m.%Y}", day, "visible") for day in (first, second)
+    ])
+    old_parsed = ExcelScheduleParser().parse(path)
+    workbook = load_workbook(path)
+    workbook.worksheets[0].sheet_state = "hidden"
+    workbook.save(path)
+    workbook.close()
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    system.repository.reconcile_publications([
+        PublicationInput(f"https://source.test/{path.name}", f"{digest}:{first}:{second}", old_parsed),
+    ])
+    active_before, _, deliveries_before = active_and_outbox(system.repository)
+    system.source.links = [(path.name, "14.–15.12.2026г.")]
+    system.source.files[path.name] = path.read_bytes()
+    await system.automatic()
+    system.notifier.notify_admins_error.assert_not_awaited()
+    result = system.notifier.notify_import.await_args.args[0]
+    assert result.parsed.dates == (second,)
+    assert result.changes == ()
+    active, _, deliveries = after = active_and_outbox(system.repository)
+    assert active[0] == active_before[0]
+    assert deliveries == deliveries_before
+    assert await system.manual() == "Новых файлов нет."
+    assert active_and_outbox(system.repository) == after
+
+
+@pytest.mark.parametrize("states", [("visible", "hidden", "visible"), ("hidden", "hidden", "hidden")])
+def test_agreeing_filename_rejects_unconfirmed_visible_scope(tmp_path, states):
+    sheets = [(f"{day}.12.2026", date(2026, 12, day), state) for day, state in zip((7, 8, 9), states, strict=True)]
+    # Excel itself requires at least one visible tab, even if it is outside the publication.
+    sheets.append(("10.12.2026", date(2026, 12, 10), "visible"))
+    path = write_workbook(tmp_path / DECEMBER_FILENAME, sheets)
+    with pytest.raises(ScheduleParseError, match="Скрытые листы"):
+        ExcelScheduleParser().parse(path)
+
+
+@pytest.mark.asyncio
+async def test_invalid_filename_requires_caption_and_visible_worksheets(system, tmp_path):
+    filename = "schedule.xlsx"
+    path = write_workbook(tmp_path / filename, [
+        ("23.11.2026 г.", MONDAY, "visible"),
+        ("24.11.2026", date(2026, 11, 24), "hidden"),
+    ])
+    system.source.links = [(filename, LABEL)]
+    system.source.files[filename] = path.read_bytes()
+    await system.automatic()
+    system.notifier.notify_admins_error.assert_not_awaited()
+    assert system.repository.published_dates() == [MONDAY]
+    before = active_and_outbox(system.repository)
+    assert await system.manual() == "Новых файлов нет."
+
+    workbook = load_workbook(path)
+    workbook.worksheets[1].sheet_state = "visible"
+    workbook.save(path)
+    workbook.close()
+    system.source.files[filename] = path.read_bytes()
+    assert "PARSE_ERROR" in await system.manual()
+    assert active_and_outbox(system.repository) == before
 
 
 def test_caption_recovery_checks_the_layout(incident_workbook, tmp_path):

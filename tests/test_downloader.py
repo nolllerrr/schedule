@@ -125,7 +125,7 @@ def test_invalid_archive_date_does_not_block_current_publications(tmp_path, capl
 
 
 def test_invalid_calendar_date_is_reported_when_no_publications_remain(tmp_path) -> None:
-    html = HTML.replace("21.-23.09.2026.xlsx", "31.02.2024.xlsx")
+    html = HTML.replace("21.-23.09.2026.xlsx", "31.02.2024.xlsx").replace("21.-23.09.2026</a>", "Архив</a>")
     downloader = ScheduleDownloader("https://example.test/schedule/", tmp_path)
 
     with pytest.raises(ScheduleParseError) as caught:
@@ -140,7 +140,7 @@ def test_invalid_calendar_date_is_reported_when_no_publications_remain(tmp_path)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("filename", ["31.02.2026.xlsx", "07.12.2026 -- 09.12.2026.xlsx"])
-async def test_invalid_filename_with_current_caption_blocks_archive_fallback(
+async def test_invalid_filename_with_current_caption_is_selected_for_workbook_confirmation(
     tmp_path, monkeypatch, filename,
 ) -> None:
     html = (
@@ -153,10 +153,25 @@ async def test_invalid_filename_with_current_caption_blocks_archive_fallback(
     )
     downloader = ScheduleDownloader("https://example.test/schedule/", tmp_path)
 
-    with pytest.raises(ScheduleParseError) as caught:
-        await downloader.find_all(today=date(2026, 12, 7))
+    [link] = await downloader.find_all(today=date(2026, 12, 7))
+    assert link.filename == filename
+    assert (link.start_date, link.end_date) == (date(2026, 12, 7),) * 2
+    assert not link.filename_confirmed
 
-    assert caught.value.diagnostic.filename == filename
+
+def test_text_range_caption_and_duplicate_invalid_filename_are_checked(tmp_path):
+    downloader = ScheduleDownloader("https://example.test/schedule/", tmp_path)
+    [link] = downloader.find_all_in_html(
+        '<table><tr><td><a href="/schedule.xlsx">7–9 декабря 2026 г.</a></td></tr></table>'
+    )
+    assert link.caption.single_range == (date(2026, 12, 7), date(2026, 12, 9))
+    assert not link.filename_confirmed
+    with pytest.raises(ScheduleParseError, match="по имени файла"):
+        downloader.find_all_in_html(
+            '<table><tr><td><a href="/schedule.xlsx">7.12.2026</a>'
+            '<a href="/schedule.xlsx">8.12.2026</a></td></tr></table>',
+            today=date(2026, 12, 7),
+        )
 
 
 def test_resolves_nubex_static_proxy_url() -> None:

@@ -2,6 +2,7 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+from openpyxl import Workbook
 
 from schedule_bot.parser.excel import (
     ExcelScheduleParser,
@@ -83,6 +84,69 @@ def test_malformed_filename_range_is_not_parsed_as_one_day(filename: str) -> Non
 
 def test_group_normalization() -> None:
     assert normalize_group(" Т -21 ") == "Т-21"
+    assert normalize_group(" ИС –22 ") == "ИС-22"
+
+
+def mirrored_workbook(tmp_path: Path) -> tuple[Workbook, Path]:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "21 декабря 2026"
+    for cell, value in {
+        "C4": "ИС–22", "G4": "Группа", "H4": "День недели",
+        "A6": "Понедельник", "H6": "Понедельник",
+        "B6": "1 пара", "G6": "1 пара", "B7": "09.00-10.30", "G7": "09.00-10.30",
+        "C6": "Первый предмет", "C8": "Преподаватель",
+        "B10": "2 пара", "G10": "2 пара", "B11": "10.50-12.20", "G11": "10.50-12.20",
+        "C10": "Второй предмет", "C12": "Преподаватель",
+    }.items():
+        sheet[cell] = value
+    return workbook, tmp_path / "21.12.2026.xlsx"
+
+
+@pytest.mark.parametrize(("cell", "value"), [
+    ("A6", "Понеделник"), ("B6", None), ("B6", "1 урок"), ("B7", "99:99-10:30"),
+])
+def test_missing_control_recovers_from_corresponding_mirrored_cell(tmp_path, cell, value):
+    book, path = mirrored_workbook(tmp_path)
+    book.active[cell] = value
+    book.save(path)
+    book.close()
+    parsed = ExcelScheduleParser().parse(path)
+    assert not parsed.validation_errors
+    assert [lesson.lesson_number for lesson in parsed.lessons] == [1, 2]
+    assert [lesson.group_name for lesson in parsed.lessons] == ["ИС-22", "ИС-22"]
+    assert parsed.lessons[0].start_time == "09:00"
+    assert any("зеркальной таблице" in warning for warning in parsed.warnings)
+
+
+def test_disagreeing_mirror_cannot_recover_missing_pair(tmp_path):
+    book, path = mirrored_workbook(tmp_path)
+    book.active["B6"] = None
+    book.active["G10"] = "3 пара"
+    book.save(path)
+    book.close()
+    parsed = ExcelScheduleParser().parse(path)
+    assert parsed.validation_errors
+    assert any("не распознан блок пары" in error for error in parsed.validation_errors)
+
+
+def test_typographic_slot_labels_and_bad_clock_are_supported_without_inventing_time(tmp_path):
+    book, path = mirrored_workbook(tmp_path)
+    sheet = book.active
+    sheet["B6"] = "1‑я пара"
+    sheet["B7"] = "09.00−10.30"
+    sheet["B10"] = "Классный час"
+    sheet["B11"] = "99.99-12.20"
+    for row in (4, 6, 7, 10, 11):
+        sheet.cell(row, 7).value = None
+        sheet.cell(row, 8).value = None
+    book.save(path)
+    book.close()
+    parsed = ExcelScheduleParser().parse(path)
+    assert not parsed.validation_errors
+    assert [(lesson.lesson_number, lesson.start_time, lesson.end_time) for lesson in parsed.lessons] == [
+        (1, "09:00", "10:30"), (None, None, None),
+    ]
 
 
 def test_workbook_is_limited_by_filename_range(schedule_workbook: Path) -> None:

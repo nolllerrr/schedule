@@ -15,6 +15,13 @@ class PublicationCaption:
     ranges: tuple[DateRange, ...] = ()
     ambiguous: bool = False
 
+    @property
+    def single_range(self) -> DateRange | None:
+        if self.ambiguous or len(self.ranges) != 1:
+            return None
+        start, end = self.ranges[0]
+        return (start, end) if start <= end else None
+
     def conflicts_with(self, declared: DateRange) -> bool:
         return self.ambiguous or self.ranges not in ((), (declared,))
 
