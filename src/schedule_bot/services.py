@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -22,6 +23,15 @@ from schedule_bot.parse_budget import parse_with_budget
 
 if TYPE_CHECKING:
     from schedule_bot.outage import ScheduleOutageTracker
+
+
+# A change to worksheet selection invalidates previously accepted snapshot keys.
+# Keep the raw SHA prefix for downloaded-file retention.
+_SOURCE_SNAPSHOT_VERSION = 2
+
+
+def _publication_snapshot_key(sha256: str, start_date: date, end_date: date) -> str:
+    return f"{sha256}:{start_date}:{end_date}:v{_SOURCE_SNAPSHOT_VERSION}"
 
 
 class ScheduleUpdater:
@@ -67,11 +77,10 @@ class ScheduleUpdater:
             parsing_deadline = asyncio.get_running_loop().time() + 120
             for downloaded in downloads:
                 link = downloaded.link
-                verify_caption = multi_source and link.caption.conflicts_with(
-                    (link.start_date, link.end_date)
+                verify_caption = multi_source and (
+                    not link.filename_confirmed or link.caption.conflicts_with((link.start_date, link.end_date))
                 )
-                # The raw SHA prefix is used by downloaded-file retention.
-                snapshot_key = (f"{downloaded.sha256}:{link.start_date}:{link.end_date}"
+                snapshot_key = (_publication_snapshot_key(downloaded.sha256, link.start_date, link.end_date)
                                 if multi_source else downloaded.sha256)
                 existing = None
                 if not verify_caption:
@@ -94,9 +103,10 @@ class ScheduleUpdater:
                         )
                     else:
                         parsed = await asyncio.to_thread(self.parser.parse, downloaded.path, **parse_options)
-                    if multi_source and verify_caption:
-                        # A corrected upstream filename for the same bytes reuses this snapshot.
-                        snapshot_key = f"{downloaded.sha256}:{parsed.start_date}:{parsed.end_date}"
+                    if multi_source:
+                        # A corrected upstream label or filename for the same bytes
+                        # reuses the same confirmed range and immutable snapshot.
+                        snapshot_key = _publication_snapshot_key(downloaded.sha256, parsed.start_date, parsed.end_date)
                 entries.append(PublicationInput(link.url, snapshot_key, parsed))
             stage = "import"
             if multi_source:

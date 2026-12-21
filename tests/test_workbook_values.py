@@ -31,6 +31,7 @@ def reference(path: Path):
 
         class Adapter:
             sheets = [(ws.title, ws.title) for ws in workbook.worksheets]
+            hidden_sheet_parts = {ws.title for ws in workbook.worksheets if ws.sheet_state != "visible"}
 
             def read_sheet(self, title, part):
                 return workbook[part]

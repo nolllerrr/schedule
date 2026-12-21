@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 from pathlib import Path
 from typing import Iterable
 
@@ -60,12 +60,14 @@ WEEKDAY_ALIASES = {
 }
 
 GROUP_PATTERN = re.compile(r"^[А-ЯЁA-Z]{1,4}\s*-\s*\d{1,3}$", re.IGNORECASE)
-LESSON_PATTERN = re.compile(r"^(?P<number>\d+)\s*пара$", re.IGNORECASE)
-CLASS_HOUR_PATTERN = re.compile(r"^кл\.?\s*час$", re.IGNORECASE)
+LESSON_PATTERN = re.compile(r"^(?P<number>\d+)(?:\s*-\s*я)?\s*пара$", re.IGNORECASE)
+CLASS_HOUR_PATTERN = re.compile(r"^(?:кл\.?|класс\.?|классный)\s*час$", re.IGNORECASE)
 TIME_PATTERN = re.compile(
-    r"(?P<start>\d{1,2}[.:]\d{2})\s*[-–—]\s*(?P<end>\d{1,2}[.:]\d{2})"
+    r"(?P<start>\d{1,2}[.:]\d{2})\s*[-‐‑‒–—−]\s*(?P<end>\d{1,2}[.:]\d{2})"
 )
 DATE_RANGE_DASHES = str.maketrans("‐‑‒–—−", "------")
+type ControlOverrides = dict[tuple[int, int], str]
+type ControlSignature = tuple[str, object] | None
 
 
 def normalize_text(value: object) -> str:
@@ -75,7 +77,7 @@ def normalize_text(value: object) -> str:
 
 
 def normalize_group(value: object) -> str:
-    text = normalize_text(value).upper()
+    text = normalize_text(value).upper().translate(DATE_RANGE_DASHES)
     return re.sub(r"\s*-\s*", "-", text)
 
 
@@ -161,6 +163,8 @@ def parse_filename_date_range(filename: str, *, exact: bool = False) -> DateRang
 
 def parse_sheet_date(title: str, *, exact: bool = False) -> date | None:
     normalized = normalize_text(title).lower()
+    if exact:
+        normalized = re.sub(r"\s*(?:года|г\.?)$", "", normalized).strip()
     match_date = re.fullmatch if exact else re.search
     match = match_date(
         r"(?P<day>\d{1,2})\s+(?P<month>[а-яё]+)\s+(?P<year>\d{4})",
@@ -204,18 +208,24 @@ class ExcelScheduleParser:
         filename = source_filename or source_path.name
         try:
             declared = parse_filename_date_range(filename)
+            if declared[0] > declared[1]:
+                raise ValueError("Invalid schedule date range in filename")
         except ValueError as error:
-            raise ScheduleParseError(
-                "Cannot determine the schedule date range from filename",
-                diagnostic=WorkbookDiagnostic(filename, None, caption),
-            ) from error
-
+            if caption.single_range is None:
+                raise ScheduleParseError(
+                    "Cannot determine the schedule date range from filename",
+                    diagnostic=WorkbookDiagnostic(filename, None, caption),
+                ) from error
+            declared = None
         diagnostic = WorkbookDiagnostic(filename, declared, caption)
-        if declared[0] > declared[1]:
-            raise ScheduleParseError("Invalid schedule date range in filename", diagnostic=diagnostic)
+        date_range = declared or caption.single_range
+        assert date_range is not None
         try:
             with WorkbookValues(source_path, self.limits) as workbook:
-                return self._parse_workbook(workbook, filename, *declared, caption=caption)
+                return self._parse_workbook(
+                    workbook, filename, *date_range, caption=caption,
+                    filename_confirmed=declared is not None,
+                )
         except _WORKBOOK_ERRORS as error:
             if isinstance(error, ScheduleParseError):
                 raise
@@ -226,56 +236,96 @@ class ExcelScheduleParser:
     @staticmethod
     def _resolve_date_range(
         workbook: WorkbookValues, diagnostic: WorkbookDiagnostic, declared: DateRange,
-    ) -> DateRange:
+    ) -> tuple[DateRange, bool]:
         caption = diagnostic.caption
-        if caption.ambiguous or len(caption.ranges) != 1:
+        if caption.single_range is None:
             raise ScheduleParseError("Неоднозначные даты в подписи ссылки", diagnostic=diagnostic)
 
         declared_start, declared_end = declared
-        caption_start, caption_end = caption.ranges[0]
+        caption_start, caption_end = caption.single_range
+        filename_unavailable = diagnostic.declared is None
         counts = Counter(day for day, _ in diagnostic.sheets)
+        worksheets = [
+            (day, reason, part in workbook.hidden_sheet_parts)
+            for (_, part), (day, reason) in zip(workbook.sheets, diagnostic.sheets, strict=True)
+        ]
+        visible_days = {day for day, _, hidden in worksheets if day is not None and not hidden}
         month_gap = (
             (declared_start.year - caption_start.year) * 12
             + declared_start.month - caption_start.month
         )
         previous_month_caption = (
-            (caption_start.year, caption_start.month) == (caption_end.year, caption_end.month)
-            and (declared_start.year, declared_start.month) == (declared_end.year, declared_end.month)
-            and month_gap == 1
+            month_gap == 1
             and declared_start.day == caption_start.day
+            and caption_end < declared_start
             and declared_start in counts
         )
         filename_within_caption = caption_start <= declared_start and declared_end <= caption_end
         caption_within_filename = declared_start <= caption_start and caption_end <= declared_end
-        nested = filename_within_caption or caption_within_filename
-        confirm_filename = filename_within_caption or previous_month_caption
+        nested = not filename_unavailable and (filename_within_caption or caption_within_filename)
+        overlap = not filename_unavailable and max(declared_start, caption_start) <= min(declared_end, caption_end)
+        confirm_filename = not filename_unavailable and (filename_within_caption or previous_month_caption)
         start, end = declared if confirm_filename else (caption_start, caption_end)
+        confirm_heading = False
+        if nested:
+            wider = (min(declared_start, caption_start), max(declared_end, caption_end))
+            extra_visible = any(wider[0] <= day <= wider[1] and not start <= day <= end for day in visible_days)
+            if extra_visible and sum(wider[0] <= day <= wider[1] for day in counts if day is not None) == (wider[1] - wider[0]).days + 1:
+                start, end = wider
+                confirm_filename = wider == declared
+        elif overlap:
+            # Partial overlap can be resolved only when one whole advertised range
+            # is visible and the other range has no visible extra date.
+            candidates = [
+                candidate for candidate, other in ((declared, caption.single_range), (caption.single_range, declared))
+                if sum(candidate[0] <= day <= candidate[1] and counts[day] == 1 for day in visible_days)
+                == (candidate[1] - candidate[0]).days + 1
+                and not any(other[0] <= day <= other[1] and not candidate[0] <= day <= candidate[1] for day in visible_days)
+            ]
+            if len(candidates) == 1:
+                start, end = candidates[0]
+                confirm_filename = candidates[0] == declared
+            else:
+                raise ScheduleParseError(
+                    "Пересекающиеся диапазоны имени и подписи не подтверждаются однозначно",
+                    diagnostic=diagnostic,
+                )
+        elif not filename_unavailable and not previous_month_caption and caption_end < declared_start:
+            # A different kind of caption typo can be resolved from the filename
+            # only when the visible tabs and the printed daily headings agree.
+            if (
+                sum(declared_start <= day <= declared_end and counts[day] == 1 for day in visible_days)
+                == (declared_end - declared_start).days + 1
+                and all(declared_start <= day <= declared_end for day in visible_days)
+                and not any(day is not None and caption_start <= day <= caption_end for day in counts)
+            ):
+                start, end = declared
+                confirm_filename = True
+                confirm_heading = True
         filename_match = "дата подтверждает диапазон в имени файла"
         outside_reason = (
             "лист вне диапазона в имени не является старым скрытым шаблоном"
             if confirm_filename else "лист вне подписи не является старым скрытым шаблоном"
         )
-        worksheets = [
-            (day, reason, part in workbook.hidden_sheet_parts)
-            for (_, part), (day, reason) in zip(workbook.sheets, diagnostic.sheets, strict=True)
-        ]
         visible_start, visible_end = start, end
-        if previous_month_caption:
+        if previous_month_caption or nested:
             # Only the contiguous visible part of the declared range is published.
-            visible_days = [
-                day for day, _, hidden in worksheets
-                if day is not None and not hidden and start <= day <= end
-            ]
-            if visible_days:
-                visible_start, visible_end = min(visible_days), max(visible_days)
+            selected_visible = [day for day in visible_days if start <= day <= end]
+            if selected_visible:
+                visible_start, visible_end = min(selected_visible), max(selected_visible)
 
         confirmed = 0
         rejected = False
         sheets = []
         for day, reason, hidden in worksheets:
             if day is None:
-                rejected = True
-            elif not nested and not confirm_filename and declared_start <= day <= declared_end:
+                if hidden and (previous_month_caption or overlap or filename_unavailable or confirm_heading) and reason in {
+                    "пропущен: дата не распознана (скрытый лист)", "некорректная календарная дата скрытого листа",
+                }:
+                    reason = "пропущен скрытый шаблон без календарной даты"
+                else:
+                    rejected = True
+            elif not filename_unavailable and not overlap and not confirm_filename and declared_start <= day <= declared_end:
                 reason = filename_match
                 rejected = True
             elif previous_month_caption and caption_start <= day <= caption_end:
@@ -298,11 +348,15 @@ class ExcelScheduleParser:
                 # Neither a stale template nor a prepared worksheet for a future day
                 # can extend the publication beyond its corroborated filename.
                 reason = "пропущен: дата вне диапазона имени файла"
-            elif nested and (
+            elif overlap and (
                 day < min(declared_start, caption_start) or day > max(declared_end, caption_end)
             ):
                 reason = "пропущен: дата вне обоих диапазонов"
-            elif not nested and hidden and day < caption_start:
+            elif overlap and hidden:
+                reason = "скрытый лист за пределами подтверждённого диапазона"
+            elif (filename_unavailable or confirm_heading) and hidden:
+                reason = "скрытый лист за пределами подписи"
+            elif not overlap and hidden and day < caption_start:
                 reason = "старый скрытый лист шаблона"
             else:
                 reason = outside_reason
@@ -314,7 +368,46 @@ class ExcelScheduleParser:
                 "Подпись ссылки и имя файла расходятся, листы не подтверждают диапазон однозначно",
                 diagnostic=replace(diagnostic, sheets=tuple(sheets)),
             )
-        return visible_start, visible_end
+        return (visible_start, visible_end), confirm_heading
+
+    @staticmethod
+    def _printed_date_matches(worksheet: Worksheet, header_row: int, sheet_date: date) -> bool:
+        dates = []
+        for row in range(1, header_row):
+            for column in range(1, worksheet.max_column + 1):
+                text = normalize_text(worksheet.cell(row, column).value).lower()
+                match = re.fullmatch(r"расписание(?: учебных)? занятий\s+на\s+(.+)", text)
+                if match:
+                    title_date = re.sub(r"\s+(?:учебного\s+года|года|г\.?)$", "", match.group(1))
+                    try:
+                        dates.append(parse_sheet_date(title_date, exact=True))
+                    except ValueError:
+                        return False
+        return bool(dates) and all(day == sheet_date for day in dates)
+
+    @staticmethod
+    def _visible_range(
+        workbook: WorkbookValues, diagnostic: WorkbookDiagnostic, declared: DateRange,
+    ) -> DateRange:
+        start, end = declared
+        target = [
+            (day, part in workbook.hidden_sheet_parts)
+            for (_, part), (day, _) in zip(workbook.sheets, diagnostic.sheets, strict=True)
+            if day is not None and start <= day <= end
+        ]
+        if not any(hidden for _, hidden in target):
+            return declared
+        visible = [day for day, hidden in target if not hidden]
+        if (
+            not visible or len(target) != (end - start).days + 1
+            or len({day for day, _ in target}) != len(target)
+            or len(visible) != (max(visible) - min(visible)).days + 1
+        ):
+            raise ScheduleParseError(
+                "Скрытые листы не позволяют однозначно определить видимую часть публикации",
+                diagnostic=diagnostic,
+            )
+        return min(visible), max(visible)
 
     def _parse_workbook(
         self,
@@ -324,27 +417,42 @@ class ExcelScheduleParser:
         end_date: date,
         *,
         caption: PublicationCaption = PublicationCaption(),
+        filename_confirmed: bool = True,
     ) -> ParsedSchedule:
         declared = (start_date, end_date)
-        recovering = caption.conflicts_with(declared)
+        recovering = not filename_confirmed or caption.conflicts_with(declared)
         sheets = []
         invalid_calendar_date = False
-        for title, _ in workbook.sheets:
+        for title, part in workbook.sheets:
+            hidden = part in workbook.hidden_sheet_parts
             try:
                 day = parse_sheet_date(title, exact=recovering)
             except ValueError:
-                invalid_calendar_date = True
-                sheets.append((None, "некорректная календарная дата"))
+                if hidden:
+                    sheets.append((None, "некорректная календарная дата скрытого листа"))
+                else:
+                    invalid_calendar_date = True
+                    sheets.append((None, "некорректная календарная дата"))
             else:
                 reason = "дата прочитана" if day is not None else "пропущен: дата не распознана"
+                if recovering and day is None and hidden:
+                    try:
+                        loose_date = parse_sheet_date(title)
+                    except ValueError:
+                        reason = "некорректная календарная дата скрытого листа"
+                    else:
+                        if loose_date is None:
+                            reason = "пропущен: дата не распознана (скрытый лист)"
                 sheets.append((day, reason))
-        diagnostic = WorkbookDiagnostic(filename, declared, caption, tuple(sheets))
+        diagnostic = WorkbookDiagnostic(filename, declared if filename_confirmed else None, caption, tuple(sheets))
         if invalid_calendar_date:
             raise ScheduleParseError("Некорректная дата листа", diagnostic=diagnostic)
 
-        start_date, end_date = (
-            self._resolve_date_range(workbook, diagnostic, declared) if recovering else declared
-        )
+        if recovering:
+            (start_date, end_date), confirm_heading = self._resolve_date_range(workbook, diagnostic, declared)
+        else:
+            start_date, end_date = self._visible_range(workbook, diagnostic, declared)
+            confirm_heading = False
         lessons: list[Lesson] = []
         parsed_dates: list[date] = []
         warnings: list[str] = []
@@ -380,9 +488,19 @@ class ExcelScheduleParser:
                 )
                 continue
 
-            day_row = self._find_matching_day_row(
-                worksheet, sheet_date, group_columns
-            )
+            if confirm_heading and not self._printed_date_matches(worksheet, header_row, sheet_date):
+                sheets[index] = (
+                    sheet_date,
+                    "дата подтверждает диапазон в имени файла, но дата в заголовке расписания не подтверждена",
+                )
+                raise ScheduleParseError(
+                    "Подпись ссылки и имя файла расходятся, листы не подтверждают диапазон однозначно",
+                    diagnostic=replace(diagnostic, sheets=tuple(sheets)),
+                )
+
+            group_boundary = self._find_group_boundary(worksheet, header_row)
+            controls = self._mirror_controls(worksheet, group_columns, group_boundary)
+            day_row = self._find_matching_day_row(worksheet, sheet_date, group_columns, controls)
             if day_row is None:
                 sheets[index] = (sheet_date, "пропущен: блок дня не найден")
                 validation_errors.append(
@@ -398,13 +516,12 @@ class ExcelScheduleParser:
             )
             if empty_confirmed:
                 confirmed_empty_dates.append(sheet_date)
-            group_boundary = self._find_group_boundary(worksheet, header_row)
             previous_errors = len(validation_errors)
             validation_errors.extend(
                 self._validate_day_layout(
                     worksheet, header_row=header_row, day_row=day_row,
                     group_columns=group_columns, group_boundary=group_boundary,
-                    empty_confirmed=empty_confirmed,
+                    empty_confirmed=empty_confirmed, controls=controls,
                 )
             )
             parsed_dates.append(sheet_date)
@@ -414,6 +531,7 @@ class ExcelScheduleParser:
                 day_row=day_row,
                 group_columns=group_columns,
                 validation_errors=validation_errors,
+                controls=controls,
             )
             lessons.extend(day_lessons)
             if not day_lessons and not empty_confirmed:
@@ -428,6 +546,9 @@ class ExcelScheduleParser:
                 if len(validation_errors) > previous_errors else "блок дня распознан"
             )
             sheets[index] = (sheet_date, reason)
+            stop_row = self._day_stop_row(worksheet, day_row, controls)
+            if any(day_row <= row < stop_row for row, _ in controls):
+                warnings.append(f"Лист {title!r}: часть обозначений восстановлена по зеркальной таблице звонков")
         if not parsed_dates:
             raise ScheduleParseError(
                 "No schedule sheets were parsed",
@@ -439,11 +560,14 @@ class ExcelScheduleParser:
                     "Листы публикации не прошли проверку структуры",
                     diagnostic=replace(diagnostic, sheets=tuple(sheets)),
                 )
+            name_range = format_date_range(declared) if filename_confirmed else "не распознан"
             warnings.append(
                 f"Видимые листы подтверждают диапазон {format_date_range((start_date, end_date))}. "
-                f"В имени файла указан диапазон {format_date_range(declared)}, "
-                f"в подписи ссылки — {format_date_range(caption.ranges[0])}."
+                f"Диапазон имени файла: {name_range}. "
+                f"В подписи ссылки — {format_date_range(caption.ranges[0])}."
             )
+        elif (start_date, end_date) != declared:
+            warnings.append(f"Скрытые листы пропущены, видимый диапазон: {format_date_range((start_date, end_date))}.")
 
         lessons.sort(
             key=lambda item: (item.lesson_date, item.group_name, item.position)
@@ -494,6 +618,59 @@ class ExcelScheduleParser:
             None,
         )
 
+    @staticmethod
+    def _control_value(worksheet: Worksheet, controls: ControlOverrides, row: int, column: int) -> object:
+        return controls.get((row, column), worksheet.cell(row, column).value)
+
+    @classmethod
+    def _control_signature(cls, value: object) -> ControlSignature:
+        label = normalize_text(value).translate(DATE_RANGE_DASHES)
+        number = LESSON_PATTERN.fullmatch(label)
+        if number:
+            return "lesson", int(number.group("number"))
+        if CLASS_HOUR_PATTERN.fullmatch(label):
+            return "lesson", "class_hour"
+        start, end = cls._parse_time(label)
+        if start is not None and end is not None:
+            return "clock", (start, end)
+        return None
+
+    def _mirror_controls(
+        self, worksheet: Worksheet, group_columns: list[tuple[int, str]], boundary: int | None,
+    ) -> ControlOverrides:
+        if boundary != group_columns[-1][0] + 4 or boundary is None:
+            return {}
+        weekdays: dict[int, tuple[str | None, str | None]] = {}
+        labels: dict[int, tuple[ControlSignature, ControlSignature]] = {}
+        for row in range(1, worksheet.max_row + 1):
+            left_day = WEEKDAY_ALIASES.get(normalize_text(worksheet.cell(row, 1).value).lower())
+            right_day = WEEKDAY_ALIASES.get(normalize_text(worksheet.cell(row, boundary + 1).value).lower())
+            left_label = self._control_signature(worksheet.cell(row, 2).value)
+            right_label = self._control_signature(worksheet.cell(row, boundary).value)
+            if (left_day and right_day and left_day != right_day) or (
+                left_label and right_label and left_label != right_label
+            ):
+                return {}
+            weekdays[row] = (left_day, right_day)
+            labels[row] = (left_label, right_label)
+
+        def agrees(row: int, kind: str) -> bool:
+            left, right = labels.get(row, (None, None))
+            return left is not None and left == right and left[0] == kind
+
+        controls: ControlOverrides = {}
+        for row, (left_day, right_day) in weekdays.items():
+            if right_day and not left_day and (agrees(row, "lesson") or agrees(row + 1, "clock")):
+                controls[row, 1] = right_day
+            left_label, right_label = labels[row]
+            if not left_label and right_label is not None:
+                kind = right_label[0]
+                if (kind == "lesson" and agrees(row + 1, "clock")) or (
+                    kind == "clock" and agrees(row - 1, "lesson")
+                ):
+                    controls[row, 2] = normalize_text(worksheet.cell(row, boundary).value)
+        return controls
+
     def _validate_day_layout(
         self,
         worksheet: Worksheet,
@@ -503,13 +680,14 @@ class ExcelScheduleParser:
         group_columns: list[tuple[int, str]],
         group_boundary: int | None,
         empty_confirmed: bool,
+        controls: ControlOverrides,
     ) -> list[str]:
         errors: list[str] = []
         groups = [group for _, group in group_columns]
         if len(groups) != len(set(groups)):
             errors.append(f"Лист {worksheet.title!r}: повторяются заголовки групп")
         # Each supported group occupies four columns, starting at column C.
-        stop_row = self._day_stop_row(worksheet, day_row)
+        stop_row = self._day_stop_row(worksheet, day_row, controls)
         end_column = group_boundary if group_boundary is not None else worksheet.max_column + 1
         last_column = max(
             column for column in range(3, end_column)
@@ -528,7 +706,9 @@ class ExcelScheduleParser:
                 )
         if any((column - 3) % 4 for column in starts):
             errors.append(f"Лист {worksheet.title!r}: изменена ширина блока группы")
-        lesson_rows = tuple(self._lesson_rows_after(worksheet, day_row))
+        lesson_rows = tuple(self._lesson_rows_after(worksheet, day_row, controls))
+        if any(right - left < 4 for left, right in zip(lesson_rows, lesson_rows[1:])):
+            errors.append(f"Лист {worksheet.title!r}: пересекаются четырёхстрочные блоки пар")
         covered_rows = {
             row for lesson_row in lesson_rows for row in range(lesson_row, lesson_row + 4)
         }
@@ -536,7 +716,7 @@ class ExcelScheduleParser:
         if not lesson_rows and not empty_confirmed:
             errors.append(f"Лист {worksheet.title!r}: блоки пар не распознаны")
         for row in range(day_row, stop_row):
-            label = normalize_text(worksheet.cell(row, 2).value)
+            label = normalize_text(self._control_value(worksheet, controls, row, 2))
             has_content = any(
                 normalize_text(worksheet.cell(row, column).value)
                 for column in range(3, min(last_column + 4, end_column))
@@ -544,7 +724,7 @@ class ExcelScheduleParser:
             # Footnotes below the last pair may occupy group columns. An orphan
             # inside the pair grid or with its own clock row is schedule data.
             orphan_clock = TIME_PATTERN.search(label) or TIME_PATTERN.search(
-                normalize_text(worksheet.cell(row + 1, 2).value)
+                normalize_text(self._control_value(worksheet, controls, row + 1, 2))
             )
             if (
                 row not in covered_rows
@@ -563,11 +743,12 @@ class ExcelScheduleParser:
         worksheet: Worksheet,
         sheet_date: date,
         group_columns: list[tuple[int, str]],
+        controls: ControlOverrides,
     ) -> int | None:
         expected = WEEKDAYS[sheet_date.weekday()]
         candidates: list[int] = []
         for row in range(1, worksheet.max_row + 1):
-            label = normalize_text(worksheet.cell(row, 1).value).lower()
+            label = normalize_text(self._control_value(worksheet, controls, row, 1)).lower()
             if WEEKDAY_ALIASES.get(label) == expected:
                 candidates.append(row)
         if not candidates:
@@ -575,7 +756,7 @@ class ExcelScheduleParser:
         return max(
             candidates,
             key=lambda row: self._day_content_score(
-                worksheet, row=row, group_columns=group_columns
+                worksheet, row=row, group_columns=group_columns, controls=controls,
             ),
         )
 
@@ -585,9 +766,10 @@ class ExcelScheduleParser:
         *,
         row: int,
         group_columns: list[tuple[int, str]],
+        controls: ControlOverrides,
     ) -> int:
         score = 0
-        for lesson_row in self._lesson_rows_after(worksheet, row):
+        for lesson_row in self._lesson_rows_after(worksheet, row, controls):
             for start_column, _ in group_columns:
                 if any(
                     normalize_text(worksheet.cell(r, c).value)
@@ -598,19 +780,18 @@ class ExcelScheduleParser:
         return score
 
     def _lesson_rows_after(
-        self, worksheet: Worksheet, day_row: int
+        self, worksheet: Worksheet, day_row: int, controls: ControlOverrides,
     ) -> Iterable[int]:
-        stop_row = self._day_stop_row(worksheet, day_row)
+        stop_row = self._day_stop_row(worksheet, day_row, controls)
         for row in range(day_row, stop_row):
-            label = normalize_text(worksheet.cell(row, 2).value)
+            label = normalize_text(self._control_value(worksheet, controls, row, 2)).translate(DATE_RANGE_DASHES)
             if LESSON_PATTERN.fullmatch(label) or CLASS_HOUR_PATTERN.fullmatch(label):
                 yield row
 
-    @staticmethod
-    def _day_stop_row(worksheet: Worksheet, day_row: int) -> int:
+    def _day_stop_row(self, worksheet: Worksheet, day_row: int, controls: ControlOverrides) -> int:
         stop_row = min(worksheet.max_row + 1, day_row + 33)
         for row in range(day_row + 1, stop_row):
-            label = normalize_text(worksheet.cell(row, 1).value).lower()
+            label = normalize_text(self._control_value(worksheet, controls, row, 1)).lower()
             if label in WEEKDAY_ALIASES:
                 stop_row = row
                 break
@@ -624,16 +805,17 @@ class ExcelScheduleParser:
         day_row: int,
         group_columns: list[tuple[int, str]],
         validation_errors: list[str],
+        controls: ControlOverrides,
     ) -> list[Lesson]:
         lessons: list[Lesson] = []
         for position, lesson_row in enumerate(
-            self._lesson_rows_after(worksheet, day_row), start=1
+            self._lesson_rows_after(worksheet, day_row, controls), start=1
         ):
-            lesson_label = normalize_text(worksheet.cell(lesson_row, 2).value)
+            lesson_label = normalize_text(self._control_value(worksheet, controls, lesson_row, 2)).translate(DATE_RANGE_DASHES)
             number_match = LESSON_PATTERN.fullmatch(lesson_label)
             lesson_number = int(number_match.group("number")) if number_match else None
             start_time, end_time = self._parse_time(
-                worksheet.cell(lesson_row + 1, 2).value
+                self._control_value(worksheet, controls, lesson_row + 1, 2)
             )
 
             for start_column, group_name in group_columns:
@@ -826,10 +1008,14 @@ class ExcelScheduleParser:
         match = TIME_PATTERN.search(normalize_text(value))
         if not match:
             return None, None
-        return (
-            ExcelScheduleParser._normalize_clock(match.group("start")),
-            ExcelScheduleParser._normalize_clock(match.group("end")),
-        )
+        try:
+            start = ExcelScheduleParser._normalize_clock(match.group("start"))
+            end = ExcelScheduleParser._normalize_clock(match.group("end"))
+            if time.fromisoformat(start) < time.fromisoformat(end):
+                return start, end
+        except ValueError:
+            pass
+        return None, None
 
     @staticmethod
     def _normalize_clock(value: str) -> str:
