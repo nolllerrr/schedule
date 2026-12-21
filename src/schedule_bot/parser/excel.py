@@ -351,6 +351,7 @@ class ExcelScheduleParser:
         validation_errors: list[str] = []
         date_groups: dict[date, tuple[str, ...]] = {}
         confirmed_empty_dates: list[date] = []
+        group_boundary_dates: list[date] = []
         for index, (title, part) in enumerate(workbook.sheets):
             sheet_date, _ = sheets[index]
             if sheet_date is None:
@@ -371,7 +372,7 @@ class ExcelScheduleParser:
                     diagnostic=replace(diagnostic, sheets=tuple(sheets)),
                 ) from error
 
-            group_columns = self._find_group_columns(worksheet)
+            header_row, group_columns = self._find_group_header(worksheet)
             if not group_columns:
                 sheets[index] = (sheet_date, "пропущен: группы не найдены")
                 validation_errors.append(
@@ -397,10 +398,12 @@ class ExcelScheduleParser:
             )
             if empty_confirmed:
                 confirmed_empty_dates.append(sheet_date)
+            group_boundary = self._find_group_boundary(worksheet, header_row)
             previous_errors = len(validation_errors)
             validation_errors.extend(
                 self._validate_day_layout(
-                    worksheet, day_row=day_row, group_columns=group_columns,
+                    worksheet, header_row=header_row, day_row=day_row,
+                    group_columns=group_columns, group_boundary=group_boundary,
                     empty_confirmed=empty_confirmed,
                 )
             )
@@ -415,6 +418,11 @@ class ExcelScheduleParser:
             lessons.extend(day_lessons)
             if not day_lessons and not empty_confirmed:
                 validation_errors.append(f"День {sheet_date} не содержит занятий и отметки ЗАНЯТИЙ НЕТ")
+            if (
+                len(validation_errors) == previous_errors
+                and group_boundary == group_columns[-1][0] + 4
+            ):
+                group_boundary_dates.append(sheet_date)
             reason = (
                 "структура блока дня не прошла проверку"
                 if len(validation_errors) > previous_errors else "блок дня распознан"
@@ -450,10 +458,8 @@ class ExcelScheduleParser:
             date_groups=date_groups,
             validation_errors=tuple(validation_errors),
             confirmed_empty_dates=tuple(confirmed_empty_dates),
+            group_boundary_dates=tuple(sorted(set(group_boundary_dates))),
         )
-
-    def _find_group_columns(self, worksheet: Worksheet) -> list[tuple[int, str]]:
-        return self._find_group_header(worksheet)[1]
 
     def _find_group_header(
         self, worksheet: Worksheet
@@ -471,22 +477,10 @@ class ExcelScheduleParser:
                 best_row = row
         return best_row, best
 
-    def _validate_day_layout(
-        self,
-        worksheet: Worksheet,
-        *,
-        day_row: int,
-        group_columns: list[tuple[int, str]],
-        empty_confirmed: bool,
-    ) -> list[str]:
-        errors: list[str] = []
-        header_row, _ = self._find_group_header(worksheet)
-        groups = [group for _, group in group_columns]
-        if len(groups) != len(set(groups)):
-            errors.append(f"Лист {worksheet.title!r}: повторяются заголовки групп")
-        # Each supported group occupies four columns, starting at column C.
-        stop_row = self._day_stop_row(worksheet, day_row)
-        end_column = next(
+    @staticmethod
+    def _find_group_boundary(worksheet: Worksheet, header_row: int) -> int | None:
+        # The source's mirrored bell table starts immediately after the last group.
+        return next(
             (
                 column
                 for column in range(3, worksheet.max_column)
@@ -497,8 +491,26 @@ class ExcelScheduleParser:
                     worksheet.cell(header_row, column + 1).value
                 ).casefold() == "день недели"
             ),
-            worksheet.max_column + 1,
+            None,
         )
+
+    def _validate_day_layout(
+        self,
+        worksheet: Worksheet,
+        *,
+        header_row: int,
+        day_row: int,
+        group_columns: list[tuple[int, str]],
+        group_boundary: int | None,
+        empty_confirmed: bool,
+    ) -> list[str]:
+        errors: list[str] = []
+        groups = [group for _, group in group_columns]
+        if len(groups) != len(set(groups)):
+            errors.append(f"Лист {worksheet.title!r}: повторяются заголовки групп")
+        # Each supported group occupies four columns, starting at column C.
+        stop_row = self._day_stop_row(worksheet, day_row)
+        end_column = group_boundary if group_boundary is not None else worksheet.max_column + 1
         last_column = max(
             column for column in range(3, end_column)
             if normalize_text(worksheet.cell(header_row, column).value)

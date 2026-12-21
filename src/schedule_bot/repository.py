@@ -1046,6 +1046,7 @@ class ScheduleRepository(ReportRepositoryMixin):
             "confirmed_empty_dates": [
                 day.isoformat() for day in parsed.confirmed_empty_dates
             ],
+            "group_boundary_dates": [day.isoformat() for day in parsed.group_boundary_dates],
             "start_date": parsed.start_date.isoformat(),
             "end_date": parsed.end_date.isoformat(),
         }
