@@ -14,10 +14,12 @@ from test_publication_regressions import active_and_outbox, subjects
 
 from schedule_bot.bot import app
 from schedule_bot.downloader import ScheduleDownloader
+from schedule_bot.import_validation import ImportQuarantinedError
 from schedule_bot.parser import ExcelScheduleParser, ScheduleParseError
 from schedule_bot.parser.diagnostics import PublicationCaption
 from schedule_bot.parser.excel import WEEKDAYS
 from schedule_bot.repository import ScheduleRepository
+from schedule_bot.schedule_api_data import ScheduleApiData
 from schedule_bot.services import ScheduleUpdater
 
 
@@ -44,6 +46,32 @@ def write_workbook(
         sheet["B7"] = "09.00-10.30"
         sheet["C6"] = subject
         sheet["C8"] = "Преподаватель"
+    workbook.save(path)
+    workbook.close()
+    return path
+
+
+def write_group_workbook(
+    path: Path,
+    groups_by_date: dict[date, tuple[str, ...]],
+    *,
+    boundary_dates: set[date] | None = None,
+):
+    write_workbook(path, [(f"{day:%d.%m.%Y}", day, "visible") for day in groups_by_date])
+    workbook = load_workbook(path)
+    for sheet, (day, groups) in zip(workbook.worksheets, groups_by_date.items(), strict=True):
+        for column, group in enumerate(groups):
+            start = 3 + column * 4
+            sheet.cell(4, start, group)
+            sheet.cell(6, start, "Синтетическое занятие")
+            sheet.cell(8, start, "Преподаватель")
+        if boundary_dates is None or day in boundary_dates:
+            boundary = 3 + 4 * len(groups)
+            sheet.cell(4, boundary, "Группа")
+            sheet.cell(4, boundary + 1, "День недели")
+            sheet.cell(6, boundary, "1 пара")
+            sheet.cell(7, boundary, "09.00-10.30")
+            sheet.cell(6, boundary + 1, WEEKDAYS[day.weekday()].capitalize())
     workbook.save(path)
     workbook.close()
     return path
@@ -134,6 +162,78 @@ def system(tmp_path, monkeypatch):
         automatic=automatic,
         manual=manual,
     )
+
+
+@pytest.mark.asyncio
+async def test_expanded_publication_accepts_explicitly_smaller_group_grid_on_new_day(system, tmp_path):
+    monday, tuesday, wednesday = (date(2026, 12, day) for day in (21, 22, 23))
+    full_groups = ("ПД-12", "ИС-21", "ИС-22")
+    system.repository.save_profile(124, role="student", target="ИС-21")
+    system.repository.save_profile(125, role="student", target="ИС-22")
+    previous = write_group_workbook(
+        tmp_path / "21.-22.12.2026.xlsx", {monday: full_groups, tuesday: full_groups},
+    )
+    system.source.links = [(previous.name, "21.–22.12.2026г.")]
+    system.source.files[previous.name] = previous.read_bytes()
+    assert "Импорт завершён" in await system.manual()
+    _, _, deliveries_before = active_and_outbox(system.repository)
+
+    expanded = write_group_workbook(
+        tmp_path / "21.-23.12.2026.xlsx",
+        {monday: full_groups, tuesday: full_groups, wednesday: ("ПД-12",)},
+    )
+    parsed = ExcelScheduleParser().parse(expanded)
+    assert parsed.group_boundary_dates == (monday, tuesday, wednesday)
+    assert parsed.validation_errors == ()
+    system.source.links = [(expanded.name, "21.–23.12.2026г.")]
+    system.source.files[expanded.name] = expanded.read_bytes()
+    await system.automatic()
+
+    system.notifier.notify_admins_error.assert_not_awaited()
+    result = system.notifier.notify_import.await_args.args[0]
+    assert result.new_dates == (wednesday,)
+    assert {change.lesson_date for change in result.changes} == {wednesday}
+    assert {change.group_name for change in result.changes} == {"ПД-12"}
+    assert result.parsed.date_groups[wednesday] == ("ПД-12",)
+    assert subjects(system.repository, day=tuesday, group="ИС-22") == ["Синтетическое занятие"]
+    assert system.repository.published_dates() == [monday, tuesday, wednesday]
+    _, _, deliveries = after = active_and_outbox(system.repository)
+    assert len(deliveries) == len(deliveries_before) + 1
+    api = ScheduleApiData(system.repository.database_path, timezone_name="Europe/Moscow", stale_after_minutes=120)
+    assert api.day("ИС-22", wednesday).status == "not_published"
+    assert api.day("ПД-12", wednesday).status == "available"
+    assert await system.manual() == "Новых файлов нет."
+    assert active_and_outbox(system.repository) == after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["missing_boundary", "gap_before_boundary", "prior_coverage"])
+async def test_smaller_group_grid_requires_evidence_and_preserves_prior_coverage(system, tmp_path, scenario):
+    monday, tuesday = date(2026, 12, 21), date(2026, 12, 22)
+    full_groups = ("ПД-12", "ИС-21", "ИС-22")
+    filename = "21.-22.12.2026.xlsx"
+    if scenario == "prior_coverage":
+        previous = write_group_workbook(tmp_path / filename, {monday: full_groups, tuesday: full_groups})
+        system.source.links = [(filename, "21.–22.12.2026г.")]
+        system.source.files[filename] = previous.read_bytes()
+        assert "Импорт завершён" in await system.manual()
+    before = active_and_outbox(system.repository)
+    smaller = write_group_workbook(
+        tmp_path / filename, {monday: full_groups, tuesday: ("ПД-12",)},
+        boundary_dates={monday} if scenario == "missing_boundary" else {monday, tuesday},
+    )
+    if scenario == "gap_before_boundary":
+        workbook = load_workbook(smaller)
+        workbook.worksheets[1].insert_cols(7, amount=8)
+        workbook.save(smaller)
+        workbook.close()
+    system.source.links = [(filename, "21.–22.12.2026г.")]
+    system.source.files[filename] = smaller.read_bytes()
+    await system.automatic()
+    error = system.notifier.notify_admins_error.await_args.args[0]
+    assert isinstance(error, ImportQuarantinedError)
+    assert f"{tuesday}: пропущены группы ИС-21, ИС-22" in error.reasons
+    assert active_and_outbox(system.repository) == before
 
 
 @pytest.mark.asyncio

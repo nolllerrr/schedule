@@ -122,6 +122,8 @@ class ParsedSchedule:
     date_groups: dict[date, tuple[str, ...]] = field(default_factory=dict)
     validation_errors: tuple[str, ...] = ()
     confirmed_empty_dates: tuple[date, ...] = ()
+    # Parser evidence for the preflight check of a newly read workbook.
+    group_boundary_dates: tuple[date, ...] = ()
 
     @property
     def groups(self) -> tuple[str, ...]:

@@ -34,6 +34,9 @@ def validate_import(
         errors.append("Дата публикации вне диапазона файла")
     if parsed.date_groups and set(parsed.date_groups) != dates:
         errors.append("Охват заголовков групп не соответствует датам публикации")
+    group_boundary_dates = set(parsed.group_boundary_dates)
+    if not group_boundary_dates <= set(parsed.date_groups):
+        errors.append("Подтверждённая граница групп вне охвата публикации")
     if not set(parsed.confirmed_empty_dates) <= dates:
         errors.append("Подтверждённый пустой день вне публикации")
     keys = [
@@ -86,7 +89,11 @@ def validate_import(
         actual_groups = set(parsed.date_groups.get(day, ())) or {
             lesson.group_name for lesson in parsed.lessons if lesson.lesson_date == day
         }
-        expected_groups = previous_groups.get(day, set()) | book_groups
+        # A structurally valid grid with an explicit right boundary establishes
+        # its own coverage. Previously accepted groups for that date still apply.
+        expected_groups = previous_groups.get(day, set())
+        if day not in group_boundary_dates:
+            expected_groups = expected_groups | book_groups
         missing = expected_groups - actual_groups
         if missing:
             anomalies.append(f"{day}: пропущены группы " + ", ".join(sorted(missing)))
